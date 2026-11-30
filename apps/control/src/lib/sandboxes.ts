@@ -4,19 +4,30 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { nodeToken } from '@nav/shared/artifacts';
 import { config } from '@nav/shared/config';
-import type { Sandbox, SandboxSnapshot } from '@nav/shared';
+import { previewUrl } from './sandboxPreview.ts';
+import { SANDBOX_LIMITS, type Sandbox, type SandboxSnapshot } from '@nav/shared';
 import { one, q, type Row } from '../db/pool.ts';
 import { NODE_TTL_S } from '../agent/cluster.ts';
 import { HttpError } from './core.ts';
 
-export const LIVE = ['starting', 'running'];
+/** Sandboxes that hold CPU and memory (and count against the live limit). */
+export const LIVE = ['starting', 'running', 'pausing', 'resuming'];
+/** Sandboxes that still exist on their node: live, paused, or between the two. */
+export const PRESENT = ['starting', 'running', 'pausing', 'paused', 'resuming'];
 
 export function sandboxOut(r: Row): Sandbox {
   return {
     id: r.id, workspaceId: r.workspace_id, name: r.name, runtime: r.runtime, image: r.image, plan: r.plan,
     networkAccess: r.network_access, status: r.status, driver: r.driver, isolated: r.driver === 'docker', egressFiltered: r.egress_filtered === true,
     nodeId: r.node_id, envKeys: r.env_keys ?? [], fromSnapshotId: r.from_snapshot_id, ttlSeconds: r.ttl_seconds,
-    expiresAt: r.expires_at, execCount: r.exec_count, lastExecAt: r.last_exec_at, error: r.error, createdAt: r.created_at, stoppedAt: r.stopped_at,
+    user: r.run_as ?? null, registryCredentialId: r.registry_credential_id ?? null, ports: r.ports ?? [],
+    previews: (r.ports ?? []).map((port: number) => ({ port, url: previewUrl(r.id, port) })),
+    allowedHosts: r.allowed_hosts ?? [], egressCredentialHosts: r.egress_credential_hosts ?? [],
+    // While paused the TTL clock stops: report when it would expire if resumed now.
+    expiresAt: r.status === 'paused' && r.ttl_remaining_s !== null && r.ttl_remaining_s !== undefined
+      ? new Date(Date.now() + Number(r.ttl_remaining_s) * 1000).toISOString() : r.expires_at,
+    pausedAt: r.paused_at ?? null, keepHome: r.keep_home !== false,
+    execCount: r.exec_count, lastExecAt: r.last_exec_at, error: r.error, createdAt: r.created_at, stoppedAt: r.stopped_at,
   };
 }
 
@@ -113,7 +124,7 @@ export async function agentJson<T>(node: AgentNode, method: string, p: string, o
  * is gone the sandbox is gone with it, so the row is closed anyway.
  */
 export async function teardownSandbox(sb: Row, status: 'stopped' | 'expired' | 'failed', error: string | null = null): Promise<Row> {
-  const claimed = await one("UPDATE sandboxes SET status = 'stopping' WHERE id = $1 AND status IN ('starting','running','failed') RETURNING *", [sb.id]);
+  const claimed = await one("UPDATE sandboxes SET status = 'stopping' WHERE id = $1 AND status IN ('starting','running','pausing','paused','resuming','failed') RETURNING *", [sb.id]);
   if (claimed) {
     const node = await nodeOf(claimed);
     if (node) await agentFetch(node, 'DELETE', `/sandboxes/${sb.id}`, { timeoutMs: 30_000 }).catch(() => {});
@@ -130,12 +141,18 @@ export async function teardownSandbox(sb: Row, status: 'stopped' | 'expired' | '
 export async function expireSandboxes(): Promise<number> {
   const due = await q("SELECT * FROM sandboxes WHERE status IN ('starting','running') AND expires_at <= now() ORDER BY expires_at LIMIT 200");
   for (const sb of due) await teardownSandbox(sb, 'expired').catch((err) => console.error('[sandboxes] expire', sb.id, (err as Error).message));
+  // Paused sandboxes hold disk on their node; past the pause limit they are deleted.
+  const stale = await q(
+    "SELECT * FROM sandboxes WHERE status = 'paused' AND paused_at <= now() - make_interval(secs => $1) ORDER BY paused_at LIMIT 200",
+    [SANDBOX_LIMITS.maxPausedSeconds],
+  );
+  for (const sb of stale) await teardownSandbox(sb, 'expired', 'paused for longer than the pause limit').catch((err) => console.error('[sandboxes] expire paused', sb.id, (err as Error).message));
   // A node that stopped heart-beating took its sandboxes with it.
   const lost = await q(
     `UPDATE sandboxes s SET status = 'failed', error = 'the node running this sandbox is gone', stopped_at = now()
-     FROM nodes n WHERE n.id = s.node_id AND s.status IN ('starting','running') AND n.last_heartbeat < now() - interval '5 minutes' RETURNING s.id`,
+     FROM nodes n WHERE n.id = s.node_id AND s.status IN ('starting','running','pausing','paused','resuming') AND n.last_heartbeat < now() - interval '5 minutes' RETURNING s.id`,
   );
-  return due.length + lost.length;
+  return due.length + stale.length + lost.length;
 }
 
 /** Removes a snapshot's archive from this control plane's artifact store. */

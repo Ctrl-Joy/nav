@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { NonRetryableError, TaskRunError, describe, encodeResult, execute, task } from '../index.js';
+import { NonRetryableError, SignalTimeoutError, TaskRunError, describe, encodeResult, execute, task } from '../index.js';
 
 const sdkUrl = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../index.js')).href;
 
@@ -123,6 +123,39 @@ test('subtasks started without await are still recorded', async () => {
   const r = await execute({ task: 'fire' });
   assert.equal(r.status, 'suspended');
   assert.equal(r.steps.length, 1);
+});
+
+test('waitForSignal() suspends, replays the payload, times out and detects divergence', async () => {
+  task('approval', async (_i, ctx) => {
+    try {
+      const decision = await ctx.waitForSignal('approved', { timeoutMs: 60_000 });
+      return { approved: decision.ok };
+    } catch (err) {
+      if (err instanceof SignalTimeoutError) return { approved: false, timedOut: err.signal };
+      throw err;
+    }
+  });
+  const r1 = await execute({ task: 'approval' });
+  assert.deepEqual(r1, { status: 'suspended', steps: [{ seq: 1, kind: 'signal', name: 'approved', timeoutMs: 60_000 }] });
+  const pending = await execute({ task: 'approval', steps: [{ seq: 1, kind: 'signal', name: 'approved', status: 'pending' }] });
+  assert.equal(pending.status, 'suspended');
+  assert.deepEqual(pending.steps, []);
+  assert.deepEqual(await execute({ task: 'approval', steps: [{ seq: 1, kind: 'signal', name: 'approved', status: 'succeeded', output: { ok: true } }] }),
+    { status: 'succeeded', output: { approved: true } });
+  assert.deepEqual(await execute({ task: 'approval', steps: [{ seq: 1, kind: 'signal', name: 'approved', status: 'timed_out' }] }),
+    { status: 'succeeded', output: { approved: false, timedOut: 'approved' } });
+  const diverged = await execute({ task: 'approval', steps: [{ seq: 1, kind: 'signal', name: 'other', status: 'succeeded', output: null }] });
+  assert.equal(diverged.status, 'failed');
+  assert.equal(diverged.error.name, 'NonDeterminismError');
+
+  task('no-timeout', async (_i, ctx) => ctx.waitForSignal('go'));
+  assert.deepEqual(await execute({ task: 'no-timeout' }), { status: 'suspended', steps: [{ seq: 1, kind: 'signal', name: 'go' }] });
+  task('bad-signal', async (_i, ctx) => ctx.waitForSignal('bad name'));
+  assert.equal((await execute({ task: 'bad-signal' })).status, 'failed');
+  task('uncaught-timeout', async (_i, ctx) => ctx.waitForSignal('go', 1000));
+  const t = await execute({ task: 'uncaught-timeout', steps: [{ seq: 1, kind: 'signal', name: 'go', status: 'timed_out' }] });
+  assert.equal(t.status, 'failed');
+  assert.equal(t.retryable, false);
 });
 
 test('encodeResult() survives large payloads and interleaved output', () => {

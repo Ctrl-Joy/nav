@@ -129,6 +129,16 @@ Per node, set the same `NAV_DATABASE_URL` and `NAV_MASTER_KEY`, plus:
 | `NAV_CONTROL_URL` | Control plane's internal API, e.g. `http://10.0.0.2:4000` (keep it on the private network) |
 | `NAV_NODE_ADDRESS` | This node's private IP; the edge and other nodes reach its instances there |
 | `NAV_NODE_BIND_IP` | Interface instance ports are published on (defaults to `NAV_NODE_ADDRESS`; never a public IP) |
+| `NAV_CONTAINER_NOFILE` | Open-file limit (nofile) for service containers: a number (default 65536, capped at the agent's own hard limit) or `inherit` for the Docker daemon's default. A start the host still refuses ("error setting rlimit") is retried without a limit |
+| `NAV_HEALTH_SETTLE_MS` | How long an instance must stay up after its first successful health probe before it counts as healthy (default 3000) |
+| `NAV_SANDBOX_REGISTRY_MIRROR` | Pull-through mirror for Docker Hub sandbox images (e.g. `mirror.gcr.io`); Docker Hub itself is the fallback |
+| `NAV_SANDBOX_IMAGE_CACHE_SECONDS` | How long a sandbox image's digest is trusted without asking the registry (default 600) |
+| `NAV_SANDBOX_PROXY_PORT` | Port of the sandbox egress proxy on the internal sandbox network's gateway (default 3128) |
+| `NAV_SANDBOX_PREVIEWS` | `0` stops the edge from routing `sbx-<id>-<port>.<apps domain>` preview hosts to the control plane |
+
+`npm run dev` as root runs the embedded Postgres as `NAV_DEV_PG_USER` (default `postgres`, else `nobody`) with its data in
+`NAV_DEV_PG_DIR` (default `/var/lib/nav-dev-pg`), since Postgres refuses to run as root; or set `NAV_DATABASE_URL` to use
+an existing database.
 
 Locally, `npm run dev -- --agents=2` starts two nodes with separate data directories, and
 `NAV_E2E_NODES=2 node scripts/e2e.ts` also checks that replicas land on different nodes.

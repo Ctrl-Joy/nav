@@ -4,14 +4,18 @@
 //   POST   /sandboxes                         {spec, snapshot}
 //   DELETE /sandboxes/:id
 //   POST   /sandboxes/:id/exec                {command, cwd, env, timeoutSeconds, stdin}
-//   PUT    /sandboxes/:id/files?path=&mode=   raw body
+//   POST   /sandboxes/:id/pause               {keepHome}
+//   POST   /sandboxes/:id/resume
+//   PUT    /sandboxes/:id/files?path=&mode=&uid=&gid=   raw body (owner and mode of a replaced file are kept)
 //   GET    /sandboxes/:id/files?path=         raw body
 //   DELETE /sandboxes/:id/files?path=&recursive=1
 //   GET    /sandboxes/:id/ls?path=
 //   POST   /sandboxes/:id/snapshot            {key}
 //   WS     /sandboxes/:id/stream              streaming exec / interactive shell (see handleStream)
+//   *      /sandboxes/:id/ports/:port/<path>  HTTP (and WebSocket upgrades) to a port the sandbox listens on (previews)
 import { timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -21,7 +25,66 @@ import type { SandboxManager } from './manager.ts';
 import { SandboxError } from './manager.ts';
 import { PathError } from './paths.ts';
 
-const ROUTE = /^\/sandboxes(?:\/([a-z0-9_]+)(?:\/(exec|files|ls|snapshot|stream))?)?$/;
+const ROUTE = /^\/sandboxes(?:\/([a-z0-9_]+)(?:\/(exec|files|ls|snapshot|stream|pause|resume))?)?$/;
+/** /sandboxes/:id/ports/:port followed by the path the sandbox's server sees. */
+export const PORT_ROUTE = /^\/sandboxes\/([a-z0-9_]+)\/ports\/(\d{1,5})(\/.*)?$/;
+const HOP = new Set(['connection', 'keep-alive', 'proxy-authorization', 'proxy-authenticate', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'authorization']);
+
+/** The request line's path for the sandbox: everything after /ports/:port, query string included. */
+function portPath(rawUrl: string, m: RegExpExecArray): string {
+  const q = rawUrl.indexOf('?');
+  return `${m[3] ?? '/'}${q >= 0 ? rawUrl.slice(q) : ''}`;
+}
+
+/** Proxies a preview request to the sandbox port (the control plane checked who may see it). */
+async function proxyPort(mgr: SandboxManager, req: IncomingMessage, res: ServerResponse, m: RegExpExecArray): Promise<void> {
+  try {
+    const target = await mgr.portTarget(m[1], Number(m[2]));
+    const headers: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !HOP.has(k)) headers[k] = v;
+    // Dev servers commonly only answer for localhost; the public host travels in X-Forwarded-Host.
+    headers.host = `localhost:${target.port}`;
+    const up = http.request({ host: target.host, port: target.port, method: req.method, path: portPath(req.url ?? '/', m), headers, timeout: 300_000 }, (r) => {
+      const out: Record<string, string | string[]> = {};
+      for (const [k, v] of Object.entries(r.headers)) if (v !== undefined && !HOP.has(k)) out[k] = v;
+      res.writeHead(r.statusCode ?? 502, out);
+      r.pipe(res);
+    });
+    up.on('timeout', () => up.destroy(new Error('timed out')));
+    up.on('error', (err) => {
+      if (res.headersSent) return void res.destroy();
+      const refused = (err as NodeJS.ErrnoException).code === 'ECONNREFUSED';
+      send(res, 502, { error: refused ? `nothing is listening on port ${target.port} in the sandbox (listen on 0.0.0.0, not 127.0.0.1)` : `could not reach port ${target.port}: ${err.message}` });
+    });
+    req.pipe(up);
+  } catch (err) {
+    send(res, err instanceof SandboxError ? err.status : 502, { error: (err as Error).message });
+  }
+}
+
+/** A WebSocket (or other upgrade) to a sandbox port: the raw request is replayed and the sockets are joined. */
+function upgradePort(mgr: SandboxManager, req: IncomingMessage, socket: Duplex, head: Buffer, m: RegExpExecArray): void {
+  socket.on('error', () => socket.destroy());
+  void mgr.portTarget(m[1], Number(m[2])).then((target) => {
+    const up = net.connect({ host: target.host, port: target.port });
+    up.once('connect', () => {
+      const lines = [`${req.method} ${portPath(req.url ?? '/', m)} HTTP/1.1`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i];
+        const lk = k.toLowerCase();
+        if (lk === 'host' || lk === 'authorization') continue;
+        lines.push(`${k}: ${req.rawHeaders[i + 1]}`);
+      }
+      lines.push(`Host: localhost:${target.port}`);
+      up.write(`${lines.join('\r\n')}\r\n\r\n`);
+      if (head.length) up.write(head);
+      up.pipe(socket);
+      socket.pipe(up);
+    });
+    up.on('error', () => socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'));
+    socket.on('close', () => up.destroy());
+  }, (err) => socket.end(`HTTP/1.1 ${err instanceof SandboxError ? err.status : 502} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`));
+}
 
 /** Stream frames from the node: first byte 1 = stdout, 2 = stderr, then the bytes. */
 export const STDOUT = 1;
@@ -70,6 +133,8 @@ function strEnv(v: unknown): Record<string, string> {
 /** Handles a sandbox request; false when the path is not a sandbox route. */
 export async function handleSandboxRequest(mgr: SandboxManager, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const url = new URL(req.url ?? '/', 'http://agent');
+  const pm = PORT_ROUTE.exec((req.url ?? '/').split('?')[0]);
+  if (pm) return await proxyPort(mgr, req, res, pm), true;
   const m = ROUTE.exec(url.pathname);
   if (!m) return false;
   const [, id, action] = m;
@@ -95,7 +160,14 @@ export async function handleSandboxRequest(mgr: SandboxManager, req: IncomingMes
       if (method === 'PUT') {
         const data = await readBody(req, SANDBOX_LIMITS.maxFileBytes);
         const mode = url.searchParams.get('mode');
-        return send(res, 200, await mgr.writeFile(id, rel, data, mode && /^[0-7]{3,4}$/.test(mode) ? parseInt(mode, 8) : undefined)), true;
+        const idParam = (name: string) => {
+          const v = url.searchParams.get(name);
+          if (v === null || v === '') return undefined;
+          if (!/^\d{1,10}$/.test(v) || Number(v) > 0xfffffffe) throw new SandboxError(400, `${name} must be a numeric id`);
+          return Number(v);
+        };
+        if (mode && !/^[0-7]{3,4}$/.test(mode)) throw new SandboxError(400, 'mode must be octal, e.g. 755');
+        return send(res, 200, await mgr.writeFile(id, rel, data, { mode: mode ? parseInt(mode, 8) : undefined, uid: idParam('uid'), gid: idParam('gid') })), true;
       }
       if (method === 'GET') {
         const file = await mgr.readFile(id, rel);
@@ -106,6 +178,11 @@ export async function handleSandboxRequest(mgr: SandboxManager, req: IncomingMes
       if (method === 'DELETE') return await mgr.remove(id, rel, url.searchParams.get('recursive') === '1'), send(res, 204), true;
     } else if (action === 'ls' && method === 'GET') {
       return send(res, 200, { items: await mgr.list(id, rel) }), true;
+    } else if (action === 'pause' && method === 'POST') {
+      const b = await readJson(req);
+      return await mgr.pause(id, b.keepHome !== false), send(res, 204), true;
+    } else if (action === 'resume' && method === 'POST') {
+      return await mgr.resume(id), send(res, 204), true;
     } else if (action === 'snapshot' && method === 'POST') {
       const { key } = await readJson(req);
       if (typeof key !== 'string' || !ARTIFACT_KEY.test(key)) throw new SandboxError(400, 'invalid snapshot key');
@@ -171,6 +248,8 @@ function handleStream(mgr: SandboxManager, id: string, ws: WebSocket): void {
 
 /** Handles a sandbox stream upgrade; false when the path is not one. */
 export function handleSandboxUpgrade(mgr: SandboxManager, wss: WebSocketServer, req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
+  const pm = PORT_ROUTE.exec((req.url ?? '/').split('?')[0]);
+  if (pm) return upgradePort(mgr, req, socket, head, pm), true;
   const url = new URL(req.url ?? '/', 'http://agent');
   const m = ROUTE.exec(url.pathname);
   if (!m || m[2] !== 'stream') return false;

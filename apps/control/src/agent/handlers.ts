@@ -187,7 +187,11 @@ export async function handleDeploy(ctx: Ctx, payload: { deployId: string; servic
       if (canceled() || result === 'canceled') throw new DeployError('canceled', 'canceled');
       if (result !== 'healthy') {
         const lost = await one("SELECT 1 FROM instances WHERE id = ANY($1) AND status = 'lost'", [newIds]);
-        const what = lost ? 'the node running it went offline' : svc.type === 'web' ? (svc.health_check_path ? `health check ${svc.health_check_path} did not return a successful response` : 'no open port detected — make sure your app listens on the PORT environment variable (0.0.0.0)') : svc.type === 'private' ? 'no open port detected on PORT' : 'process exited';
+        const crashed = await one('SELECT last_exit_code FROM instances WHERE id = ANY($1) AND last_exit_code IS NOT NULL LIMIT 1', [newIds]);
+        const what = lost ? 'the node running it went offline'
+          : crashed ? `the process exited during the health check (exit code ${crashed.last_exit_code})`
+          : svc.type === 'web' ? (svc.health_check_path ? `health check ${svc.health_check_path} did not return a successful response` : 'no HTTP response on PORT — make sure your app listens on the PORT environment variable (0.0.0.0)')
+          : svc.type === 'private' ? 'nothing accepted connections on PORT' : 'process exited';
         throw new DeployError('update_failed', `instance failed to become healthy: ${what}`);
       }
       // Let the edge pick up the new upstreams (LISTEN nav_routes, ~100ms debounce) before reporting live.

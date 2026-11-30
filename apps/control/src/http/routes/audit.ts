@@ -46,6 +46,12 @@ async function workspaceOf(req: FastifyRequest): Promise<string | null> {
   if (params.ws) return params.ws;
   const prefix = (req.routeOptions.url ?? '').replace(/^\/api\/v1\//, '').split('/')[0];
   const table = OWNERS[prefix];
+  if (table === 'services' && params.id) {
+    // Services may be addressed by slug: record the service's id as the target.
+    const svc = await one('SELECT id, workspace_id FROM services WHERE id = $1 OR slug = $1 LIMIT 1', [params.id]).catch(() => null);
+    if (svc) req.auditTargetId = svc.id;
+    return svc?.workspace_id ?? null;
+  }
   if (table && params.id) return (await one(`SELECT workspace_id FROM ${table} WHERE id = $1`, [params.id]).catch(() => null))?.workspace_id ?? null;
   const row = params.id
     ? await one(
@@ -64,6 +70,8 @@ declare module 'fastify' {
     auditOrgId?: string;
     /** Set by handlers that write their own, richer audit row (sandbox exec: command and exit code). */
     auditSkip?: boolean;
+    /** The resolved id of the target when the route was called with another name for it (a service slug). */
+    auditTargetId?: string;
   }
 }
 
@@ -107,7 +115,7 @@ export async function recordAudit(req: FastifyRequest): Promise<void> {
     `INSERT INTO audit_logs (org_id, workspace_id, actor_id, actor_email, actor_kind, action, target_type, target_id, ip, user_agent, data)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
     [orgId, workspaceId, req.user!.id, req.user!.email, req.authKind ?? 'session', action, target,
-      params.id ?? params.userId ?? params.inviteId ?? params.domainId ?? params.tokenId ?? params.groupId ?? params.workspaceId ?? null,
+      req.auditTargetId ?? params.id ?? params.userId ?? params.inviteId ?? params.domainId ?? params.tokenId ?? params.groupId ?? params.workspaceId ?? null,
       req.ip, String(req.headers['user-agent'] ?? '').slice(0, 300), { method: req.method, path: req.url.split('?')[0], fields: body }],
   );
 }

@@ -46,7 +46,10 @@ export function workflowRun(r: Row): WorkflowRun {
 }
 
 export function workflowStep(r: Row): WorkflowStep {
-  return { seq: r.seq, kind: r.kind, task: r.task, childRunId: r.child_run_id, until: r.until };
+  return {
+    seq: r.seq, kind: r.kind, task: r.task, childRunId: r.child_run_id, until: r.until,
+    signalName: r.signal_name ?? null, receivedAt: r.received_at ?? null, timeoutAt: r.kind === 'signal' ? r.until ?? null : null,
+  };
 }
 
 export function service(r: Row): Service {
@@ -76,6 +79,7 @@ export function service(r: Row): Service {
     instanceCount: r.instance_count,
     autoscaling: r.autoscaling,
     autoDeploy: r.auto_deploy,
+    gitPollSeconds: r.git_poll_seconds ?? null,
     buildFilter: r.build_filter,
     cronSchedule: r.cron_schedule,
     disk: r.disk,

@@ -6,7 +6,7 @@ import { id } from '@nav/shared/ids';
 import { one, q, tx, type Row } from '../db/pool.ts';
 import { changed } from '../lib/core.ts';
 import {
-  MAX_DEPTH, MAX_STEPS_PER_RUN, RunLimitError, afterTerminal, assertRunCapacity, attemptFailed, enqueueRun, parseDescribe, stepsResolved, type DiscoveredTask,
+  MAX_DEPTH, MAX_STEPS_PER_RUN, RunLimitError, SIGNAL_NAME, afterTerminal, assertRunCapacity, attemptFailed, enqueueRun, parseDescribe, stepsResolved, type DiscoveredTask,
 } from '../lib/workflows.ts';
 import { startOneOff, type Ctx } from './handlers.ts';
 import type { Artifact } from './runtime/types.ts';
@@ -71,15 +71,20 @@ export async function discoverTasks(ctx: Ctx, svc: Row, deploy: Row, artifact: A
   return parseDescribe(r.result);
 }
 
-/** The journal as the SDK expects it: each step with its child's outcome (or whether the sleep is due). */
+/** The journal as the SDK expects it: each step with its child's outcome, whether its sleep is due, or its signal. */
 async function journal(runId: string): Promise<object[]> {
   const rows = await q(
-    `SELECT s.seq, s.kind, s.task, s.child_run_id, s.until <= now() AS due, c.status AS child_status, c.output, c.error
+    `SELECT s.seq, s.kind, s.task, s.child_run_id, s.until <= now() AS due, s.signal_name, s.payload, s.received_at,
+       c.status AS child_status, c.output, c.error
      FROM workflow_steps s LEFT JOIN workflow_runs c ON c.id = s.child_run_id WHERE s.run_id = $1 ORDER BY s.seq`,
     [runId],
   );
   return rows.map((s) => {
     if (s.kind === 'sleep') return { seq: s.seq, kind: 'sleep', status: s.due ? 'succeeded' : 'pending' };
+    if (s.kind === 'signal') {
+      if (s.received_at) return { seq: s.seq, kind: 'signal', name: s.signal_name, status: 'succeeded', output: s.payload ?? null };
+      return { seq: s.seq, kind: 'signal', name: s.signal_name, status: s.due ? 'timed_out' : 'pending' };
+    }
     const status = !s.child_status ? 'failed' : ['succeeded', 'failed', 'canceled'].includes(s.child_status) ? s.child_status : 'pending';
     return {
       seq: s.seq, kind: 'run', task: s.task, runId: s.child_run_id, status,
@@ -89,16 +94,17 @@ async function journal(runId: string): Promise<object[]> {
   });
 }
 
-/** Records the steps a suspended execution asked for: child runs and sleeps. The run waits for them. */
+/** Records the steps a suspended execution asked for: child runs, sleeps and signal waits. The run waits for them. */
 export async function suspend(run: Row, svc: Row, steps: any[], log: Log): Promise<void> {
   if (!Array.isArray(steps)) return void (await attemptFailed(run, 'the SDK reported an invalid suspension', false));
   const existing = await q('SELECT seq FROM workflow_steps WHERE run_id = $1', [run.id]);
   const known = new Set(existing.map((s) => s.seq));
   const fresh = steps.filter((s) => s && Number.isInteger(s.seq) && s.seq > 0 && !known.has(s.seq));
-  if (existing.length + fresh.length > MAX_STEPS_PER_RUN) return void (await attemptFailed(run, `a run may have at most ${MAX_STEPS_PER_RUN} subtasks and sleeps`, false));
+  if (existing.length + fresh.length > MAX_STEPS_PER_RUN) return void (await attemptFailed(run, `a run may have at most ${MAX_STEPS_PER_RUN} subtasks, sleeps and signal waits`, false));
   if (fresh.some((s) => s.kind === 'run') && run.depth + 1 > MAX_DEPTH) return void (await attemptFailed(run, `subtasks may nest at most ${MAX_DEPTH} levels deep`, false));
   const defs = new Map((await q('SELECT * FROM workflow_tasks WHERE deploy_id = $1', [run.deploy_id])).map((t) => [t.name, t]));
   const sleeps: number[] = [];
+  const signals: { name: string; ms: number | null; received: boolean }[] = [];
   const children: string[] = [];
   const ok = await tx(async (c): Promise<boolean | string> => {
     const cur = await c.query('SELECT status FROM workflow_runs WHERE id = $1 FOR UPDATE', [run.id]);
@@ -116,6 +122,24 @@ export async function suspend(run: Row, svc: Row, steps: any[], log: Log): Promi
         const ms = Math.min(Math.max(0, Number(s.ms) || 0), 366 * 86_400_000);
         await c.query("INSERT INTO workflow_steps (run_id, seq, kind, until) VALUES ($1,$2,'sleep', now() + make_interval(secs => $3))", [run.id, s.seq, ms / 1000]);
         sleeps.push(ms);
+        continue;
+      }
+      if (s.kind === 'signal') {
+        if (typeof s.name !== 'string' || !SIGNAL_NAME.test(s.name)) continue;
+        const ms = s.timeoutMs == null ? null : Math.min(Math.max(0, Number(s.timeoutMs) || 0), 366 * 86_400_000);
+        // A signal sent before the run got here was buffered: the oldest one with this name is consumed now.
+        const buffered = (await c.query(
+          `UPDATE workflow_signals SET consumed_seq = $3 WHERE id = (
+             SELECT id FROM workflow_signals WHERE run_id = $1 AND name = $2 AND consumed_seq IS NULL ORDER BY created_at, id LIMIT 1 FOR UPDATE)
+           RETURNING payload`,
+          [run.id, s.name, s.seq],
+        )).rows[0];
+        await c.query(
+          `INSERT INTO workflow_steps (run_id, seq, kind, signal_name, until, payload, received_at)
+           VALUES ($1,$2,'signal',$3, CASE WHEN $4::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $4::float8) END, $5, CASE WHEN $6 THEN now() END)`,
+          [run.id, s.seq, s.name, ms === null ? null : ms / 1000, buffered ? JSON.stringify(buffered.payload ?? null) : null, !!buffered],
+        );
+        signals.push({ name: s.name, ms, received: !!buffered });
         continue;
       }
       if (s.kind !== 'run' || typeof s.task !== 'string') continue;
@@ -136,7 +160,8 @@ export async function suspend(run: Row, svc: Row, steps: any[], log: Log): Promi
     }
     await c.query(
       `UPDATE workflow_runs SET status = 'waiting', updated_at = now(),
-         wake_at = (SELECT min(until) FROM workflow_steps WHERE run_id = $1 AND kind = 'sleep' AND until > now()) WHERE id = $1`,
+         wake_at = (SELECT min(until) FROM workflow_steps WHERE run_id = $1 AND until > now()
+                    AND (kind = 'sleep' OR (kind = 'signal' AND received_at IS NULL))) WHERE id = $1`,
       [run.id],
     );
     return true;
@@ -149,6 +174,11 @@ export async function suspend(run: Row, svc: Row, steps: any[], log: Log): Promi
     return;
   }
   if (children.length) log(`==> Waiting for ${children.length} subtask${children.length === 1 ? '' : 's'}: ${children.join(', ')}`);
+  for (const sig of signals) {
+    if (sig.received) { log(`==> Signal ${sig.name} was already received`); continue; }
+    log(`==> Waiting for signal ${sig.name}${sig.ms === null ? '' : ` (timeout ${(sig.ms / 1000).toFixed(sig.ms < 10_000 ? 1 : 0)}s)`}`);
+    if (sig.ms !== null) await enqueueRun(run.id, run.service_id, { runAt: new Date(Date.now() + sig.ms) });
+  }
   for (const ms of sleeps) {
     log(`==> Sleeping for ${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`);
     await enqueueRun(run.id, run.service_id, { runAt: new Date(Date.now() + ms) });

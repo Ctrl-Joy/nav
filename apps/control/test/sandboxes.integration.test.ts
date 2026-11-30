@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import type { Server } from 'node:http';
+import http, { type Server } from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -247,6 +247,83 @@ test('sandboxes expire at their TTL and are cleaned up', async () => {
   await assert.rejects(short.exec('echo hi'), (e: { status: number }) => e.status === 409);
   // Untouched: the main sandbox has hours left.
   assert.equal((await main.refresh()).status, 'running');
+});
+
+test('uploads keep the mode of the file they replace; commands run with umask 022', { skip: process.platform === 'win32' && 'POSIX modes' }, async () => {
+  assert.equal((await main.writeFile('run.sh', '#!/bin/sh\necho one\n', { mode: 0o755 })).mode, 0o755);
+  const again = await main.writeFile('run.sh', '#!/bin/sh\necho two\n');
+  assert.equal(again.mode, 0o755, 'an edited script stays executable');
+  assert.equal((await main.exec('./run.sh')).stdout, 'two\n');
+  assert.equal((await main.writeFile('fresh.txt', 'x')).mode, 0o644);
+  assert.equal((await main.exec('touch made.txt && stat -c %a made.txt')).stdout.trim(), '644');
+});
+
+test('pause stops everything and keeps the files; resume picks up where it left off', async () => {
+  const sb = await create({ ttlSeconds: 600 });
+  await sb.writeFile('keep.txt', 'still here');
+  const paused = await sb.pause();
+  assert.equal(paused.status, 'paused');
+  assert.ok(paused.pausedAt);
+  await assert.rejects(sb.exec('echo hi'), (e: { status: number; code: string }) => e.status === 409 && e.code === 'sandbox_paused');
+  // Paused sandboxes do not count against the live limit.
+  const live = await nav.list({ status: 'live' });
+  assert.ok(!live.some((s) => s.id === sb.id));
+  // The TTL clock stops while paused.
+  await db.q("UPDATE sandboxes SET expires_at = now() - interval '1 hour' WHERE id = $1", [sb.id]);
+  await lib.expireSandboxes();
+  assert.equal((await sb.refresh()).status, 'paused');
+  const resumed = await sb.resume();
+  assert.equal(resumed.status, 'running');
+  assert.ok(new Date(resumed.expiresAt).getTime() > Date.now() + 500_000, 'the TTL left at pause time is restored');
+  assert.equal(await sb.readText('keep.txt'), 'still here');
+  assert.equal((await sb.exec('echo back')).stdout.trim(), 'back');
+  await sb.delete();
+});
+
+function viaHost(host: string, p: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: API_PORT, path: p, headers: { host, ...headers } }, (res) => {
+      let body = '';
+      res.on('data', (c) => (body += c));
+      res.on('end', () => resolve({ status: res.statusCode!, body, headers: res.headers }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+}
+
+test('private previews of a port the sandbox serves on', async () => {
+  const port = await freePort();
+  const sb = await create({ ports: [port], ttlSeconds: 600 });
+  assert.deepEqual(sb.info.ports, [port]);
+  const server = `require('http').createServer((q,s)=>s.end('hello from '+q.url+' host='+q.headers.host+' fwd='+q.headers['x-forwarded-host'])).listen(${port},'0.0.0.0')`;
+  void sb.execStream(`node -e "${server}"`, { timeoutSeconds: 120 }).catch(() => {});
+  const { previewHost } = await import('../src/lib/sandboxPreview.ts');
+  const host = `${previewHost(sb.id, port)}:${API_PORT}`;
+  let r = await viaHost(host, '/x?y=1');
+  assert.equal(r.status, 401, 'nobody gets in without signing in');
+  for (let i = 0; i < 50; i++) {
+    r = await viaHost(host, '/x?y=1', { authorization: `Bearer ${token}` });
+    if (r.status === 200) break;
+    await new Promise((res) => setTimeout(res, 200));
+  }
+  assert.equal(r.status, 200, r.body);
+  assert.equal(r.body, `hello from /x?y=1 host=localhost:${port} fwd=${host}`);
+  // The API is never served on preview hosts.
+  assert.equal((await viaHost(host, '/api/v1/workspaces', { authorization: `Bearer ${token}` })).body.startsWith('hello from /api/v1/workspaces'), true);
+
+  // Browser flow: a short-lived link sets a cookie for this one host.
+  const link = await sb.preview(port);
+  const u = new URL(link.signInUrl);
+  const signIn = await viaHost(host, `${u.pathname}${u.search}`);
+  assert.equal(signIn.status, 302);
+  const cookie = String(signIn.headers['set-cookie']).split(';')[0];
+  assert.match(cookie, /^__nav_sbx_preview=/);
+  assert.equal((await viaHost(host, '/', { cookie })).status, 200);
+  assert.equal((await viaHost(`${previewHost(sb.id, port + 1)}:${API_PORT}`, '/', { cookie })).status, 404, 'another port is another host');
+  assert.equal((await viaHost(host, `${u.pathname}?token=forged.token`)).status, 401);
+  await assert.rejects(sb.preview(port + 1), (e: { status: number }) => e.status === 400);
+  await sb.delete();
 });
 
 test('deleting a sandbox removes everything', async () => {

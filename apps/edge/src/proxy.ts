@@ -49,6 +49,17 @@ export interface EdgeOptions {
    * apps domain there too.
    */
   controlPlane?: { host: string; target: { host: string; port: number }; apexRedirect?: string } | null;
+  /**
+   * Private previews of sandbox ports: hosts `sbx-<id>-<port>.<domain>` go to the control plane, which checks the
+   * caller and relays to the sandbox's node (it serves nothing else on those hosts).
+   */
+  sandboxPreviews?: { domain: string; target: { host: string; port: number } } | null;
+}
+
+/** A sandbox preview host under `domain` (one label: sbx-<id>-<port>). */
+export function isSandboxPreviewHost(host: string, domain: string): boolean {
+  const suffix = `.${domain.toLowerCase()}`;
+  return host.endsWith(suffix) && /^sbx-[0-9a-z]{6,40}-\d{1,5}$/.test(host.slice(0, -suffix.length));
 }
 
 /** Paths of the control plane that only nodes may call; the edge answers 404 for them on the dashboard host. */
@@ -184,7 +195,9 @@ export class Edge {
   readonly cache = new EdgeCache();
   private cacheVersions = new Map<string, string>();
   readonly balancer: Balancer;
-  private opts: Required<Omit<EdgeOptions, 'metrics' | 'acmeLookup' | 'hasCert' | 'table' | 'wake' | 'controlPlane'>> & EdgeOptions;
+  private opts: Required<Omit<EdgeOptions, 'metrics' | 'acmeLookup' | 'hasCert' | 'table' | 'wake' | 'controlPlane' | 'sandboxPreviews'>> & EdgeOptions;
+  /** Synthetic route for sandbox preview hosts (relayed by the control plane). */
+  private previewRoute: Route | null = null;
   /** Synthetic route for the control plane host (no service id: no metrics, cache or sleep). */
   private controlRoute: Route | null = null;
   private agents = new Map<string, http.Agent>();
@@ -202,6 +215,15 @@ export class Edge {
       ...opts,
     };
     this.balancer = new Balancer(this.opts.ejectMs);
+    const sp = opts.sandboxPreviews;
+    if (sp) {
+      this.previewRoute = {
+        serviceId: '', slug: 'sandbox-preview', type: 'web', suspended: false, maintenanceMode: false, status: 'live',
+        staticHeaders: [], staticRoutes: [], artifact: null, domains: [], ipRules: [],
+        upstreams: [{ id: 'control', host: sp.target.host, port: sp.target.port }],
+        edgeCache: { enabled: false, maxTtlSeconds: 1 }, cacheVersion: '', sleeping: false,
+      };
+    }
     const cp = opts.controlPlane;
     if (cp?.host) {
       this.controlRoute = {
@@ -211,6 +233,11 @@ export class Edge {
         edgeCache: { enabled: false, maxTtlSeconds: 1 }, cacheVersion: '', sleeping: false,
       };
     }
+  }
+
+  private previewFor(host: string): Route | null {
+    const sp = this.opts.sandboxPreviews;
+    return this.previewRoute && sp && isSandboxPreviewHost(host, sp.domain) ? this.previewRoute : null;
   }
 
   /** The control plane route when `host` is the dashboard host. */
@@ -335,6 +362,17 @@ export class Edge {
 
     const control = this.controlFor(host);
     if (control) { this.proxyControl(req, res, rc, control, pathOnly); return; }
+    const preview = this.previewFor(host);
+    if (preview) {
+      if (this.opts.forceHttps && !rc.secure && this.opts.hasCert?.(rc.host)) {
+        const port = this.opts.httpsPort === 443 ? '' : `:${this.opts.httpsPort}`;
+        res.writeHead(301, { location: `https://${rc.host}${port}${req.url ?? '/'}`, 'content-length': 0, 'x-request-id': rc.requestId });
+        res.end();
+        return;
+      }
+      this.proxyToService(req, res, preview, rc, 0);
+      return;
+    }
     const cp = this.opts.controlPlane;
     if (cp?.apexRedirect && host === cp.apexRedirect) {
       const portPart = /:(\d+)$/.exec(String(req.headers.host ?? ''))?.[0] ?? '';
@@ -604,6 +642,13 @@ export class Edge {
       this.upgraded.add(socket);
       socket.once('close', () => this.upgraded.delete(socket));
       this.connectUpgrade(req, socket, head, control, rc, 0);
+      return;
+    }
+    const preview = this.previewFor(host);
+    if (preview) {
+      this.upgraded.add(socket);
+      socket.once('close', () => this.upgraded.delete(socket));
+      this.connectUpgrade(req, socket, head, preview, rc, 0);
       return;
     }
     const match = this.table.lookup(host);

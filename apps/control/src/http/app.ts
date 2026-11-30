@@ -21,6 +21,7 @@ import { githubAppRoutes } from './routes/githubApp.ts';
 import { internalRoutes } from './routes/internal.ts';
 import { mfaRoutes } from './routes/mfa.ts';
 import { attachShellRelay } from './shell.ts';
+import { handlePreviewRequest } from './sandboxPreviewRelay.ts';
 import { keyValueRoutes } from './routes/keyvalue.ts';
 import { registryRoutes } from './routes/registries.ts';
 import { streamRoutes } from './routes/streams.ts';
@@ -73,6 +74,12 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.decorateRequest('user', null);
   app.decorateRequest('authKind', null);
   app.decorateRequest('tokenWorkspaceId', null);
+
+  // Sandbox preview hosts are relayed to the sandbox before anything else; the API is never served on them.
+  app.addHook('onRequest', (req, reply, done) => {
+    if (handlePreviewRequest(req.raw, reply.raw)) return reply.hijack();
+    done();
+  });
 
   app.addHook('onRequest', async (req, reply) => {
     reply.header('x-content-type-options', 'nosniff');
@@ -132,7 +139,8 @@ export async function buildApp(): Promise<FastifyInstance> {
       await databaseFeatureRoutes(api);
       await envGroupRoutes(api);
       await blueprintRoutes(api);
-      await webhookRoutes(api);
+      // Encapsulated: adds a form-body parser for form-encoded push webhooks.
+      await api.register(webhookRoutes);
       await githubAppRoutes(api);
       await platformRoutes(api);
       await orgRoutes(api);

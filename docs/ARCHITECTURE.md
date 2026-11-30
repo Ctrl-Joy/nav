@@ -73,8 +73,11 @@ does not provide kernel-level isolation** — use docker for untrusted code.
 3. **Build** (`build_in_progress`): fetch commit (`git clone --depth 50` + checkout sha), detect runtime, restore build
    cache, run build command, produce artifact. Skipped for rollbacks (artifact reused).
 4. **Pre-deploy** (`pre_deploy_in_progress`): optional command (e.g. migrations) in the new artifact with the service env.
-5. **Update** (`update_in_progress`): start N new instances; for web/private services wait for the port to listen and
-   `healthCheckPath` to return 2xx/3xx (timeout 5 min). Then atomically mark new instances healthy → `NOTIFY nav_routes`,
+5. **Update** (`update_in_progress`): start N new instances and wait until they are healthy: web services must return
+   2xx/3xx on `healthCheckPath`, or without one answer any HTTP response on `/`; private services must accept and hold a
+   TCP connection on PORT (a bare connect is not enough: Docker's port proxy accepts connections even when nothing
+   listens). The instance must then stay up for `NAV_HEALTH_SETTLE_MS` (3 s); a process that exits fails the deploy
+   with its exit code. Then atomically mark new instances healthy → `NOTIFY nav_routes`,
    mark the previous deploy `deactivated`, drain old instances (SIGTERM, 30 s grace, SIGKILL).
 6. `live`. Failure at any step leaves the previous deploy serving (zero-downtime) and marks `*_failed`.
 

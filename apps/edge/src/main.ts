@@ -31,6 +31,13 @@ function controlPlaneRoute() {
   return { host: config.dashboardHost, target, apexRedirect: apex };
 }
 
+/** Sandbox preview hosts (sbx-<id>-<port>.<appsDomain>) are relayed by the control plane at NAV_CONTROL_URL. */
+function sandboxPreviewRoute() {
+  if (process.env.NAV_SANDBOX_PREVIEWS === '0') return null;
+  const u = new URL(config.controlUrl);
+  return { domain: config.appsDomain, target: { host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || (u.protocol === 'https:' ? 443 : 80)) } };
+}
+
 const edge = new Edge({
   table,
   production,
@@ -39,6 +46,7 @@ const edge = new Edge({
   forceHttps: process.env.NAV_EDGE_FORCE_HTTPS === '1',
   httpsPort: config.edgeHttpsPort,
   controlPlane: controlPlaneRoute(),
+  sandboxPreviews: sandboxPreviewRoute(),
   hasCert: (host) => certs.hasCert(host),
   acmeLookup: async (token) => {
     const { rows } = await pool.query<{ key_auth: string }>('SELECT key_auth FROM acme_challenges WHERE token = $1', [token]);

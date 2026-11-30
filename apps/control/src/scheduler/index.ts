@@ -14,6 +14,7 @@ import { expirePreviewEnvironments } from '../lib/previews.ts';
 import { deleteStoredArtifact } from '@nav/shared/artifacts';
 import { snapshotJob } from '../http/routes/snapshots.ts';
 import { expireSandboxes } from '../lib/sandboxes.ts';
+import { pollRepositories } from '../lib/gitPoll.ts';
 
 async function withLock(key: number, fn: () => Promise<void>): Promise<void> {
   const c = await pool.connect();
@@ -201,4 +202,5 @@ export function startScheduler(): void {
   every('free-sleep', 60_000, 9006, async () => { await sleepIdleServices(); });
   every('sandbox-expiry', 10_000, 9007, async () => { await expireSandboxes(); });
   every('workflows', 15_000, 9008, sweepWorkflowRuns);
+  every('git-poll', 30_000, 9009, async () => { await pollRepositories(); });
 }

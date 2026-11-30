@@ -12,8 +12,9 @@ import { config } from '@nav/shared/config';
 import { one, q } from '../db/pool.ts';
 import { authenticate, workspaceRole, type AuthUser } from './auth.ts';
 import { SANDBOX_STREAM_PATH, relaySandboxStream } from './sandboxRelay.ts';
+import { handlePreviewUpgrade } from './sandboxPreviewRelay.ts';
 
-const PATH = /^\/api\/v1\/services\/([a-z0-9_]+)\/shell$/;
+const PATH = /^\/api\/v1\/services\/([a-z0-9_-]+)\/shell$/;
 
 export function reject(socket: Duplex, status: number, message: string): void {
   socket.end(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n${message}`);
@@ -39,6 +40,7 @@ export function sameOrigin(req: IncomingMessage): boolean {
 export function attachShellRelay(app: FastifyInstance): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
   app.server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (handlePreviewUpgrade(req, socket, head)) return;
     const url = new URL(req.url ?? '/', 'http://control');
     const sandbox = SANDBOX_STREAM_PATH.exec(url.pathname);
     if (sandbox) return relaySandboxStream(wss, req, socket, head, sandbox[1]);
@@ -50,7 +52,7 @@ export function attachShellRelay(app: FastifyInstance): void {
       const user = fake.user as AuthUser | null;
       if (!user) return reject(socket, 401, 'Unauthorized');
       if (fake.authKind === 'session' && !sameOrigin(req)) return reject(socket, 403, 'Forbidden');
-      const svc = await one('SELECT id, workspace_id, name FROM services WHERE id = $1', [m[1]]);
+      const svc = await one('SELECT id, workspace_id, name FROM services WHERE id = $1 OR slug = $1 LIMIT 1', [m[1]]);
       if (!svc) return reject(socket, 404, 'Not Found');
       // Same rules as the API: membership or org role, the workspace's and org's 2FA policy, developer or above.
       const denied = await workspaceRole(fake, svc.workspace_id, 'developer').then(() => null, (err: { status?: number }) => err.status ?? 404);

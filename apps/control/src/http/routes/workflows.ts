@@ -1,4 +1,6 @@
-// Workflows API: tasks discovered from the live deploy, runs (start / list / inspect / cancel / retry) and run logs.
+// Workflows API: tasks discovered from the live deploy, runs (start / list / inspect / cancel / retry / signal) and
+// run logs. POST /workflow-runs/:id/signal {name, payload?} wakes a run waiting in ctx.waitForSignal(name), or
+// buffers the signal until the run gets there.
 // A workflow is a service of type 'workflow'; `:id` accepts its id or slug. Besides users (session or API key),
 // services may call the run endpoints with their injected NAV_WORKFLOWS_TOKEN, scoped to their own workspace.
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -7,7 +9,7 @@ import type { Role } from '@nav/shared';
 import { one, q, type Row } from '../../db/pool.ts';
 import { badRequest, notFound, recordEvent } from '../../lib/core.ts';
 import * as ser from '../../lib/serialize.ts';
-import { cancelRun, createRun, retryRun, runCounts, tasksOf } from '../../lib/workflows.ts';
+import { cancelRun, createRun, retryRun, runCounts, signalRun, tasksOf } from '../../lib/workflows.ts';
 import { requireUser, workspaceRole } from '../auth.ts';
 import { fetchLogs, streamLogs } from './services.ts';
 
@@ -126,6 +128,14 @@ export async function workflowRoutes(app: FastifyInstance) {
     const ids = await cancelRun(run);
     if (ids.length) await recordEvent({ workspaceId: svc.workspace_id, serviceId: svc.id, actorId, kind: 'workflow_run_canceled', data: { runId: run.id, task: run.task, canceled: ids.length } });
     return ser.workflowRun((await one('SELECT * FROM workflow_runs WHERE id = $1', [run.id]))!);
+  });
+
+  app.post('/workflow-runs/:id/signal', async (req) => {
+    const { run, svc, actorId } = await runFor(req, 'developer', true);
+    const body = z.object({ name: z.string().min(1).max(128), payload: z.unknown().optional() }).parse(req.body ?? {});
+    const res = await signalRun(run, body.name, body.payload);
+    await recordEvent({ workspaceId: svc.workspace_id, serviceId: svc.id, actorId, kind: 'workflow_run_signaled', data: { runId: run.id, task: run.task, signal: body.name, delivered: res.delivered } });
+    return { ...res, run: ser.workflowRun((await one('SELECT * FROM workflow_runs WHERE id = $1', [run.id]))!) };
   });
 
   app.post('/workflow-runs/:id/retry', async (req, reply) => {

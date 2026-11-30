@@ -33,9 +33,14 @@ test('the sandbox container is locked down', () => {
   assert.equal(h.MemorySwap, h.Memory, 'no swap beyond the memory limit');
   assert.equal(h.NanoCpus, 0.5e9);
   assert.equal(h.PidsLimit, SANDBOX_PLANS[0].pids);
-  // The only writable places: the /workspace volume and small tmpfs mounts.
-  assert.deepEqual(h.Mounts, [{ Type: 'volume', Source: 'nav-sbx-sbx_test1', Target: '/workspace' }]);
-  assert.deepEqual(Object.keys(h.Tmpfs ?? {}).sort(), ['/home/sandbox', '/tmp']);
+  // The only writable places: the /workspace and $HOME volumes (HOME survives pause / resume) and a small /tmp.
+  assert.deepEqual(h.Mounts, [
+    { Type: 'volume', Source: 'nav-sbx-sbx_test1', Target: '/workspace' },
+    { Type: 'volume', Source: 'nav-sbx-sbx_test1-home', Target: '/home/sandbox' },
+  ]);
+  assert.deepEqual(Object.keys(h.Tmpfs ?? {}).sort(), ['/tmp']);
+  assert.equal(c.User, undefined, "without a user the image's USER applies");
+  assert.equal(sandboxContainerSpec(spec({ user: '1000:1000' })).User, '1000:1000');
   for (const opts of Object.values(h.Tmpfs ?? {})) assert.match(opts, /nosuid/);
   assert.deepEqual(h.PortBindings, {});
   assert.equal(h.PublishAllPorts, false);

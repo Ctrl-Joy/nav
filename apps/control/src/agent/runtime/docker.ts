@@ -10,6 +10,7 @@ import tar from 'tar-stream';
 import { config } from '@nav/shared/config';
 import { pipeLines } from '../util.ts';
 import type { SecretFile } from '@nav/shared';
+import { containerNofile, isRlimitError, nofileUlimits, warnRlimitFallback } from './ulimits.ts';
 import type { Artifact, BuildContext, Driver, ExecSession, Handle, StartSpec, Usage } from './types.ts';
 
 export const DEFAULT_CONTAINER_PORT = 10000;
@@ -355,37 +356,51 @@ export function dockerDriver(): Driver {
       const env = { ...spec.env, ...(spec.oneOff ? {} : { PORT: String(containerPort) }) };
       const command = spec.command ?? spec.artifact.startCommand;
       const mounts: Docker.MountSettings[] = spec.disk ? [{ Type: 'volume', Source: `nav-disk-${spec.serviceId}-${spec.disk.name}`, Target: spec.disk.mountPath }] : [];
-      const container = await docker.createContainer({
-        name: `nav-${spec.instanceId}`,
-        Image: spec.artifact.ref,
-        Cmd: command ? ['/bin/sh', '-c', command] : undefined,
-        Env: Object.entries(env).map(([k, v]) => `${k}=${v}`),
-        Labels: { 'nav.instance': spec.instanceId, 'nav.service': spec.serviceId, 'nav.workspace': spec.workspaceId },
-        ExposedPorts: spec.oneOff ? undefined : { [`${containerPort}/tcp`]: {} },
-        HostConfig: {
-          NetworkMode: network,
-          PortBindings: spec.oneOff ? undefined : { [`${containerPort}/tcp`]: [{ HostIp: config.nodeBindIp, HostPort: '' }] },
-          Memory: spec.plan.memoryMB * 1024 * 1024,
-          MemorySwap: spec.plan.memoryMB * 1024 * 1024,
-          NanoCpus: Math.round(spec.plan.cpu * 1e9),
-          PidsLimit: 512,
-          CapDrop: ['ALL'],
-          CapAdd: ['CHOWN', 'SETUID', 'SETGID', 'NET_BIND_SERVICE', 'DAC_OVERRIDE', 'FOWNER'],
-          SecurityOpt: ['no-new-privileges:true'],
-          Mounts: mounts,
-          Tmpfs: { '/tmp': 'rw,nosuid,nodev,size=256m' },
-          LogConfig: { Type: 'json-file', Config: { 'max-size': '10m', 'max-file': '2' } },
-          Ulimits: [{ Name: 'nofile', Soft: 65536, Hard: 65536 }],
-        },
-        NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: spec.oneOff ? [] : [spec.slug] } } },
-      });
-      if (spec.files.length) {
-        const pack = tar.pack();
-        for (const f of spec.files) pack.entry({ name: `etc/secrets/${f.filename}`, mode: 0o444 }, f.content);
-        pack.finalize();
-        await container.putArchive(pack as unknown as NodeJS.ReadableStream, { path: '/' });
+      const imageRef = spec.artifact.ref;
+      const create = async (ulimits: Docker.HostConfig['Ulimits']) => {
+        const c = await docker.createContainer({
+          name: `nav-${spec.instanceId}`,
+          Image: imageRef,
+          Cmd: command ? ['/bin/sh', '-c', command] : undefined,
+          Env: Object.entries(env).map(([k, v]) => `${k}=${v}`),
+          Labels: { 'nav.instance': spec.instanceId, 'nav.service': spec.serviceId, 'nav.workspace': spec.workspaceId },
+          ExposedPorts: spec.oneOff ? undefined : { [`${containerPort}/tcp`]: {} },
+          HostConfig: {
+            NetworkMode: network,
+            PortBindings: spec.oneOff ? undefined : { [`${containerPort}/tcp`]: [{ HostIp: config.nodeBindIp, HostPort: '' }] },
+            Memory: spec.plan.memoryMB * 1024 * 1024,
+            MemorySwap: spec.plan.memoryMB * 1024 * 1024,
+            NanoCpus: Math.round(spec.plan.cpu * 1e9),
+            PidsLimit: 512,
+            CapDrop: ['ALL'],
+            CapAdd: ['CHOWN', 'SETUID', 'SETGID', 'NET_BIND_SERVICE', 'DAC_OVERRIDE', 'FOWNER'],
+            SecurityOpt: ['no-new-privileges:true'],
+            Mounts: mounts,
+            Tmpfs: { '/tmp': 'rw,nosuid,nodev,size=256m' },
+            LogConfig: { Type: 'json-file', Config: { 'max-size': '10m', 'max-file': '2' } },
+            Ulimits: ulimits,
+          },
+          NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: spec.oneOff ? [] : [spec.slug] } } },
+        });
+        if (spec.files.length) {
+          const pack = tar.pack();
+          for (const f of spec.files) pack.entry({ name: `etc/secrets/${f.filename}`, mode: 0o444 }, f.content);
+          pack.finalize();
+          await c.putArchive(pack as unknown as NodeJS.ReadableStream, { path: '/' });
+        }
+        return c;
+      };
+      let container = await create(nofileUlimits(containerNofile()));
+      try {
+        await container.start();
+      } catch (err) {
+        // A host whose hard limit is lower than what we asked for: fall back to the daemon's default.
+        if (!isRlimitError(err)) throw err;
+        warnRlimitFallback(err);
+        await container.remove({ force: true }).catch(() => {});
+        container = await create([]);
+        await container.start();
       }
-      await container.start();
       attachLogs(container, spec.onLog);
       let port: number | null = null;
       if (!spec.oneOff) {

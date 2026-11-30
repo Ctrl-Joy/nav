@@ -157,21 +157,4 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/** Waits until a TCP port accepts connections, or an HTTP path answers 2xx/3xx. */
-export async function healthy(host: string, port: number, path: string | null, timeoutMs = 5000): Promise<boolean> {
-  if (!path) {
-    return new Promise((resolve) => {
-      const s = net.connect({ host, port, timeout: timeoutMs });
-      s.once('connect', () => { s.destroy(); resolve(true); });
-      s.once('error', () => resolve(false));
-      s.once('timeout', () => { s.destroy(); resolve(false); });
-    });
-  }
-  try {
-    const res = await fetch(`http://${host}:${port}${path}`, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs), headers: { 'user-agent': 'NAV-HealthCheck/1.0' } });
-    await res.body?.cancel();
-    return res.status >= 200 && res.status < 400;
-  } catch {
-    return false;
-  }
-}
+export { healthy } from './health.ts';

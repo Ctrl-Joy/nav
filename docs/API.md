@@ -90,7 +90,7 @@ its workspaces and revokes their sessions and API keys. Users must have an email
 | GET | `/workspaces/:ws/repos` | repos visible via the user's GitHub token / app installations → `Page<Repo>` |
 | GET | `/git/branches?repoUrl=` | branch list for any reachable repo (uses `git ls-remote`) → `{items: string[]}` |
 | POST | `/webhooks/github` | GitHub webhook receiver (HMAC `X-Hub-Signature-256`), no auth |
-| POST | `/deploy-hooks/:serviceId?key=TOKEN` | Deploy hook; optional `?ref=<sha>` or `?imgURL=` → `{deploy}` |
+| POST | `/deploy-hooks/:serviceId?key=TOKEN` | Deploy hook; optional `?ref=<sha>` or `?imgURL=` → `{deploy}`. Also works as a GitHub / GitLab / Gitea repository push webhook (JSON or form-encoded): only pushes to the service's branch deploy, `[skip ci]` and the build filter apply, pings return 200 — no GitHub App needed |
 
 ## Services
 
@@ -98,8 +98,8 @@ its workspaces and revokes their sessions and API keys. Users must have an email
 |---|---|---|
 | GET | `/workspaces/:ws/services` | `?type=&environmentId=&q=` → `Page<Service>` (includes previews only with `?includePreviews=1`) |
 | POST | `/workspaces/:ws/services` | `CreateServiceInput` → `{service, deploy}` (first deploy auto-queued) |
-| GET | `/services/:id` | `Service` |
-| PATCH | `/services/:id` | `UpdateServiceInput` → `Service` (does not redeploy; build/start changes apply next deploy) |
+| GET | `/services/:id` | `Service`. Every `/services/:id/...` route accepts the service id or its slug |
+| PATCH | `/services/:id` | `UpdateServiceInput` → `Service` (does not redeploy; build/start changes apply next deploy). `gitPollSeconds` (60–86400, `null` = off) polls the branch with `git ls-remote` and deploys new commits (trigger `poll`) — for repos without the GitHub App |
 | DELETE | `/services/:id` | stops instances, removes routes, deletes data |
 | POST | `/services/:id/suspend` | stop all instances, edge serves 503 |
 | POST | `/services/:id/resume` | redeploys current artifact |
@@ -108,7 +108,7 @@ its workspaces and revokes their sessions and API keys. Users must have an email
 | GET | `/services/:id/instances` | `Page<Instance>` |
 | POST | `/services/:id/deploy-hook/rotate` | → `{deployHookUrl}` |
 | GET | `/services/:id/previews` | preview services for PRs → `Page<Service>` |
-| POST | `/services/:id/previews` | `{branch, prNumber?}` manual preview → `{service, deploy}` |
+| POST | `/services/:id/previews` | `{branch, prNumber?}` manual preview → `{service, deploy}`; an existing preview for the same PR (or, without a PR number, the same branch) is redeployed instead of duplicated |
 
 ### Deploys
 
@@ -179,8 +179,11 @@ A workflow is a service with `type: 'workflow'` (create and deploy it with the s
 | GET | `/workflows/:id/runs` | *token* `?status=a,b&task=&q=&scope=all&parentRunId=&cursor=&limit=` → `Page<WorkflowRun>` (top-level runs unless `scope=all` or `parentRunId`) |
 | GET | `/workflow-runs/:id` | *token* `{run, steps, tree}`: the run, its replay journal, and every run in its tree |
 | POST | `/workflow-runs/:id/cancel` | *token* cancels the run and its unfinished subtasks |
+| POST | `/workflow-runs/:id/signal` | *token* `{name, payload?}` → `{delivered, buffered, run}`: wakes the run's oldest pending `ctx.waitForSignal(name)` with `payload`; with none pending the signal is buffered (up to 100 per run) and delivered when the run reaches one. 409 for finished runs |
 | POST | `/workflow-runs/:id/retry` | new run with the same task and input (failed or canceled top-level runs) |
 | GET | `/workflow-runs/:id/logs` | *token* `{items: LogLine[]}` (stream `workflow`); `/logs/stream` for SSE |
+
+Waiting for an outside event: inside a task, `const event = await ctx.waitForSignal('deploy-finished', { timeoutMs: 3_600_000 })` suspends the run (no container, no concurrency slot, one step of the run's 1,000) until something calls `POST /workflow-runs/:id/signal` with `name: 'deploy-finished'` (SDK: `createClient().signalRun(runId, name, payload)`; CLI: `nav workflows signal <run-id> <name> --payload '<json>'`). It resolves with the payload; after `timeoutMs` it rejects with `SignalTimeoutError` (no timeout when omitted). On a retry, signal steps that never received a payload wait again; received ones replay.
 
 ## Postgres
 
@@ -228,17 +231,22 @@ developers create, run commands, move files and snapshot. Every exec is audited 
 and exit code, never its output. Limits: TTL 60 s – 24 h (default 15 min); 10 live sandboxes per workspace
 (`workspaces.sandbox_limit` overrides); 50 snapshots per workspace; exec timeout 1 – 3600 s (default 60);
 1 MiB of stdout and of stderr per synchronous exec; 64 KiB commands; 1 MiB stdin; 50 MiB per file; 100 env vars;
-8 concurrent commands per sandbox.
+8 concurrent commands per sandbox; 50 paused sandboxes per workspace, each paused for at most 7 days; 10 preview
+ports; 100 allowed hosts and 20 egress credentials per sandbox.
 
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/sandbox-plans` | `{plans, images, limits}` |
 | GET | `/workspaces/:ws/sandboxes` | `?status=live\|all` → `{items: Sandbox[]}` |
-| POST | `/workspaces/:ws/sandboxes` | `{runtime?: node\|python\|bash, image?, plan?, ttlSeconds?, env?, networkAccess?: none\|egress, snapshotId?, name?}` → `Sandbox` (201, running); 429 `sandbox_limit` |
+| POST | `/workspaces/:ws/sandboxes` | `{runtime?: node\|python\|bash, image?, plan?, ttlSeconds?, env?, networkAccess?: none\|egress, allowedHosts?, egressCredentials?, ports?, user?, registryCredentialId?, snapshotId?, name?}` → `Sandbox` (201, running); 429 `sandbox_limit` |
 | GET/DELETE | `/sandboxes/:id` | DELETE kills its commands and removes its files (the row stays, status `stopped`) |
+| POST | `/sandboxes/:id/pause` | `{keepHome?: true}` → `Sandbox` (`paused`). Every process stops and CPU and memory are freed; `/workspace` stays, and `$HOME` too unless `keepHome: false`. The TTL clock stops; paused sandboxes do not count as live |
+| POST | `/sandboxes/:id/resume` | → `Sandbox` (`running`) on the same node, with the TTL that was left (at least a minute); 429 `sandbox_limit` when the workspace is at its live limit |
+| GET | `/sandboxes/:id/previews` | `{items: [{port, url}]}` |
+| POST | `/sandboxes/:id/previews` | `{port}` → `{port, url, signInUrl, signInExpiresAt, sessionSeconds}`: open `signInUrl` in a browser (valid 5 min; sets a 12 h cookie for that one preview host), or call `url` with `Authorization: Bearer <API key>` |
 | POST | `/sandboxes/:id/exec` | `{command, cwd?, env?, timeoutSeconds?, stdin?}` → `{exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs}`; on timeout the whole process tree is killed and `exitCode` is null |
 | GET (WS) | `/sandboxes/:id/exec/stream` | WebSocket. Send `{type:'start', command?, cwd?, env?, timeoutSeconds?, tty?, cols?, rows?}` (no command = interactive shell); receive binary frames `[1=stdout\|2=stderr, ...bytes]`, then `{type:'exit', code, timedOut}`. Send binary frames (stdin), `{type:'eof'}`, `{type:'resize', cols, rows}`, `{type:'kill'}` |
-| PUT | `/sandboxes/:id/files?path=&mode=` | raw body (`application/octet-stream`) → `{size}` |
+| PUT | `/sandboxes/:id/files?path=&mode=&uid=&gid=` | raw body (`application/octet-stream`) → `{size, mode, uid, gid}`. Replacing a file keeps its owner and mode; a new file belongs to the sandbox user with mode 0644 |
 | GET | `/sandboxes/:id/files?path=` | raw bytes |
 | DELETE | `/sandboxes/:id/files?path=&recursive=1` | |
 | GET | `/sandboxes/:id/ls?path=` | `{items: [{name, path, type, size, modifiedAt}]}` |
@@ -248,6 +256,25 @@ and exit code, never its output. Limits: TTL 60 s – 24 h (default 15 min); 10 
 
 Paths are relative to `/workspace` (`a/b`, `/a/b` and `/workspace/a/b` are the same file); `..`, backslashes, `:`
 and control characters are refused, and symlinks that lead outside the sandbox are refused (403).
+
+- **User.** Commands run as `user` (a name from the image, a uid, or `uid:gid`), else the image's `USER`.
+  `/workspace` and `$HOME` belong to that user, and every command starts with `umask 022`.
+- **Images.** The defaults and operator-allowlisted repositories (`NAV_SANDBOX_IMAGES`), or any image on the registry
+  of `registryCredentialId` (a workspace registry credential, private images included). The node remembers the digest
+  it pulled per image and credential (`NAV_SANDBOX_IMAGE_CACHE_SECONDS`, default 600) and reuses its copy while the
+  registry's manifest still matches. If Docker Hub rate-limits it, the node falls back to a digest it has already
+  verified. `NAV_SANDBOX_REGISTRY_MIRROR` (for example `mirror.gcr.io`) serves Docker Hub images first.
+- **Allowed hosts.** `allowedHosts: ["registry.npmjs.org", "*.pypi.org"]` limits egress to those hosts (`*.x` means
+  subdomains of x). The sandbox runs on an internal-only network, and `HTTP_PROXY` / `HTTPS_PROXY` point at the
+  node's egress proxy, which refuses other hosts and names that resolve to private addresses.
+  `egressCredentials: [{host, header, value}]` makes the proxy add a header for that host, so the sandbox never sees
+  the value. Call that host over `http://` (for example `ANTHROPIC_BASE_URL=http://api.anthropic.com`) and the proxy
+  sends the request on over HTTPS with the header set. HTTPS through `CONNECT` is tunnelled as is. Values are stored
+  encrypted and never returned; `egressCredentialHosts` lists which hosts have one.
+- **Previews.** `ports: [3000]` makes `https://sbx-<id>-<port>.<apps domain>` a private preview for workspace
+  developers. The app must listen on `0.0.0.0`. It sees `Host: localhost:<port>` and the public host in
+  `X-Forwarded-Host`; WebSockets work. A sandbox with ports and no network joins the internal-only network, so the
+  node can reach the port while nothing inside reaches out.
 
 ## Blueprints (Infrastructure as code: `nav.yaml`)
 

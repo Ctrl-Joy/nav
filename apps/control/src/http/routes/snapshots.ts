@@ -14,7 +14,7 @@ export async function snapshotJob(kind: 'disk_snapshot' | 'disk_restore', svc: R
 }
 
 async function svcWithDisk(req: FastifyRequest, min: 'viewer' | 'developer' | 'admin'): Promise<Row> {
-  const svc = await one('SELECT * FROM services WHERE id = $1', [(req.params as { id: string }).id]);
+  const svc = await one('SELECT * FROM services WHERE id = $1 OR slug = $1 LIMIT 1', [(req.params as { id: string }).id]);
   if (!svc) throw notFound('service');
   await workspaceRole(req, svc.workspace_id, min).catch((err) => { throw err.status === 403 ? err : notFound('service'); });
   if (!svc.disk) throw badRequest('this service has no persistent disk');

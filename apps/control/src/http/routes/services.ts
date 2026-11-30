@@ -43,6 +43,7 @@ const CreateService = z.object({
   plan: z.string().optional(),
   instanceCount: z.number().int().min(1).max(100).optional(),
   autoDeploy: z.enum(['commit', 'checks', 'off']).optional(),
+  gitPollSeconds: z.number().int().min(60).max(86_400).nullable().optional(),
   cronSchedule: z.string().max(100).nullable().optional(),
   envVars: z.array(EnvVar).max(500).optional(),
   secretFiles: z.array(SecretFile).max(50).optional(),
@@ -73,7 +74,7 @@ const COLUMN: Record<string, string> = {
   name: 'name', environmentId: 'environment_id', runtime: 'runtime', repoUrl: 'repo_url', branch: 'branch', rootDir: 'root_dir', imageUrl: 'image_url',
   buildCommand: 'build_command', startCommand: 'start_command', preDeployCommand: 'pre_deploy_command', dockerfilePath: 'dockerfile_path',
   dockerContext: 'docker_context', publishPath: 'publish_path', healthCheckPath: 'health_check_path', port: 'port', plan: 'plan',
-  instanceCount: 'instance_count', autoDeploy: 'auto_deploy', cronSchedule: 'cron_schedule', disk: 'disk', previews: 'previews',
+  instanceCount: 'instance_count', autoDeploy: 'auto_deploy', gitPollSeconds: 'git_poll_seconds', cronSchedule: 'cron_schedule', disk: 'disk', previews: 'previews',
   autoscaling: 'autoscaling', buildFilter: 'build_filter', staticHeaders: 'static_headers', staticRoutes: 'static_routes', maintenanceMode: 'maintenance_mode',
   ipAllowList: 'ip_allow_list', edgeCache: 'edge_cache', shutdownDelaySeconds: 'shutdown_delay_s', registryCredentialId: 'registry_credential_id',
 };
@@ -238,6 +239,7 @@ export async function serviceRoutes(app: FastifyInstance) {
       let value: unknown = v;
       if (k === 'repoUrl' && v) value = validateRepoUrl(v as string);
       if (k === 'cronSchedule' && v) validateCron(v as string);
+      if (k === 'gitPollSeconds' && v !== null && !(next.repo_url ?? body.repoUrl)) throw badRequest('gitPollSeconds needs a Git-backed service');
       if (k === 'healthCheckPath' && v && !(v as string).startsWith('/')) throw badRequest('healthCheckPath must start with /');
       if (k === 'rootDir' && typeof v === 'string' && (v.includes('..') || /^[/\\]/.test(v))) throw badRequest('rootDir must be relative');
       if (k === 'disk') validateDisk(v as never);
