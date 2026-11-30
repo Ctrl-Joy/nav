@@ -157,7 +157,8 @@ export async function orgRole(req: FastifyRequest, orgId: string, min: OrgRole =
 
 /** Loads a workspace-scoped row (services, databases, ...) and checks membership. 404 hides existence. */
 export async function scoped(req: FastifyRequest, table: 'services' | 'databases' | 'env_groups' | 'blueprints' | 'projects', rowId: string, min: Role = 'viewer') {
-  const row = await one(`SELECT * FROM ${table} WHERE id = $1`, [rowId]);
+  // Services can also be named by their slug (globally unique), like workflows.
+  const row = await one(`SELECT * FROM ${table} WHERE ${table === 'services' ? 'id = $1 OR slug = $1' : 'id = $1'} LIMIT 1`, [rowId]);
   if (!row) throw notFound(table.replace(/s$/, '').replace('_', ' '));
   const role = await workspaceRole(req, row.workspace_id, min).catch((err) => {
     throw err.status === 403 ? err : notFound(table.replace(/s$/, ''));

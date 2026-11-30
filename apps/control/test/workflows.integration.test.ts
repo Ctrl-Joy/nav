@@ -175,7 +175,7 @@ test('a workflow service builds and its tasks are discovered at deploy time', { 
   }
 
   const wf = (await call('GET', `/api/v1/workflows/${workflowId}`, { cookie })).body;
-  assert.deepEqual(wf.tasks.map((t: any) => t.name).sort(), ['flaky', 'send-email', 'slow-report', 'square', 'sum-of-squares', 'validate-signup', 'welcome']);
+  assert.deepEqual(wf.tasks.map((t: any) => t.name).sort(), ['await-approval', 'flaky', 'send-email', 'slow-report', 'square', 'sum-of-squares', 'validate-signup', 'welcome']);
   const flaky = wf.tasks.find((t: any) => t.name === 'flaky');
   assert.equal(flaky.retries, 3);
   assert.equal(flaky.backoffSeconds, 0.5);
@@ -294,4 +294,36 @@ test('idempotency keys, cancellation of a waiting run, and service tokens', { ti
   assert.equal((await call('GET', `/api/v1/services/${workflowId}`, { bearer: token })).status, 404);
   assert.equal((await call('GET', '/api/v1/auth/me', { bearer: token })).status, 401);
   assert.equal((await call('PATCH', `/api/v1/workflows/${workflowId}`, { bearer: token, body: { maxConcurrency: 2 } })).status, 404);
+});
+
+test('signals: a run waits for an outside event, early signals are buffered, a missing one times out', { timeout: 3 * 60_000 }, async () => {
+  assert.ok(workflowId, 'the workflow deployed');
+  // Delivered while the run waits (it holds no process meanwhile).
+  const waiting = await start('await-approval', {});
+  await until('the run to wait for its signal', async () => {
+    const d = await detail(waiting.id);
+    return d.run.status === 'waiting' && d.steps.some((st: any) => st.kind === 'signal' && st.signalName === 'approval') ? d : null;
+  }, 90_000);
+  const sent = await call('POST', `/api/v1/workflow-runs/${waiting.id}/signal`, { cookie, body: { name: 'approval', payload: { approved: true, by: 'ada' } } });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.delivered, true);
+  const done = await finished(waiting.id);
+  assert.equal(done.run.status, 'succeeded', done.run.error);
+  assert.deepEqual(done.run.output, { approved: true, by: 'ada' });
+
+  // Sent before the run gets there: buffered, then taken when the step is reached. Services use their token.
+  const { workflowsToken } = await import('../src/lib/workflows.ts');
+  const early = await start('await-approval', {});
+  const buffered = await call('POST', `/api/v1/workflow-runs/${early.id}/signal`, { bearer: workflowsToken(workspaceId), body: { name: 'approval', payload: { approved: true, by: 'ci' } } });
+  assert.equal(buffered.status, 200, JSON.stringify(buffered.body));
+  const e = await finished(early.id);
+  assert.deepEqual(e.run.output, { approved: true, by: 'ci' });
+
+  // Nobody answers: the step times out and the task decides what that means.
+  const late = await start('await-approval', { timeoutMs: 1500 });
+  const l = await finished(late.id);
+  assert.deepEqual(l.run.output, { approved: false, timedOut: true });
+
+  // Finished runs take no more signals.
+  assert.equal((await call('POST', `/api/v1/workflow-runs/${late.id}/signal`, { cookie, body: { name: 'approval' } })).status, 409);
 });

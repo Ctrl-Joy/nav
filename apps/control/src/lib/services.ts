@@ -42,7 +42,8 @@ export function reservedSlugs(): Set<string> {
 }
 
 export async function uniqueServiceSlug(name: string): Promise<string> {
-  const base = slugify(name);
+  // sbx-<id>-<port> hosts are sandbox previews (the edge routes them before services).
+  const base = slugify(name).replace(/^sbx-/, 'sbx0-');
   const reserved = reservedSlugs();
   for (let i = 0; i < 50; i++) {
     const candidate = i === 0 ? base : `${base}-${randomBytes(2).toString('hex')}`;
@@ -115,13 +116,13 @@ export async function createService(opts: CreateOptions): Promise<{ service: Row
     const res = await c.query(
       `INSERT INTO services (id, workspace_id, environment_id, name, slug, type, runtime, repo_url, branch, root_dir, installation_id, image_url,
          build_command, start_command, pre_deploy_command, dockerfile_path, docker_context, publish_path, health_check_path, port, plan,
-         instance_count, auto_deploy, cron_schedule, disk, previews, parent_service_id, pr_number, deploy_hook_token)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29) RETURNING *`,
+         instance_count, auto_deploy, cron_schedule, disk, previews, parent_service_id, pr_number, deploy_hook_token, git_poll_seconds)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30) RETURNING *`,
       [serviceId, opts.workspaceId, i.environmentId ?? null, i.name.trim(), slug, type, runtime, repoUrl, branch, (i.rootDir ?? '').replace(/^\.\/?/, '').replace(/\/$/, ''),
         installationId, i.imageUrl ?? null, i.buildCommand || null, i.startCommand || null, i.preDeployCommand || null, i.dockerfilePath ?? 'Dockerfile',
         i.dockerContext ?? '.', i.publishPath || null, type === 'web' ? i.healthCheckPath || null : null, i.port ?? null, plan,
         type === 'cron' || type === 'workflow' ? 1 : instanceCount, i.autoDeploy ?? 'commit', type === 'cron' ? i.cronSchedule : null, i.disk ?? null,
-        i.previews ?? { mode: 'off', expireAfterDays: 7 }, opts.parentServiceId ?? null, opts.prNumber ?? null, randomBytes(16).toString('hex')],
+        i.previews ?? { mode: 'off', expireAfterDays: 7 }, opts.parentServiceId ?? null, opts.prNumber ?? null, randomBytes(16).toString('hex'), repoUrl ? i.gitPollSeconds ?? null : null],
     );
     await replaceEnv(c, 'service', serviceId, i.envVars ?? []);
     await replaceFiles(c, 'service', serviceId, i.secretFiles ?? []);
@@ -153,8 +154,11 @@ export function repoPathError(p: string): string | null {
  * groups, only IS_PULL_REQUEST and the NAV_* variables every deploy gets.
  */
 export async function createPreview(parent: Row, branch: string, prNumber: number | null, actorId: string | null, sha?: string, opts: { untrusted?: boolean } = {}): Promise<{ service: Row; deploy: Row | null }> {
-  if (prNumber) {
-    const existing = await one('SELECT * FROM services WHERE parent_service_id = $1 AND pr_number = $2', [parent.id, prNumber]);
+  {
+    // One preview per PR, and one per branch for previews made without a PR number: a repeat request redeploys it.
+    const existing = prNumber
+      ? await one("SELECT * FROM services WHERE parent_service_id = $1 AND pr_number = $2 AND status <> 'deleting' ORDER BY created_at DESC LIMIT 1", [parent.id, prNumber])
+      : await one("SELECT * FROM services WHERE parent_service_id = $1 AND pr_number IS NULL AND branch = $2 AND status <> 'deleting' ORDER BY created_at DESC LIMIT 1", [parent.id, branch]);
     if (existing) {
       // A preview made for a same-repository PR never turns into a fork's (a PR's head repository cannot change),
       // but be safe: untrusted code never deploys into a service that holds the parent's secrets.

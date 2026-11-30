@@ -6,14 +6,16 @@
 // refuses to run these in production unless NAV_ALLOW_UNISOLATED_SANDBOXES=1.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { chmod, lstat, mkdir, readdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdir, readdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { config } from '@nav/shared/config';
 import { extractInto, packDir } from '@nav/shared/artifacts';
 import { SANDBOX_LIMITS, type SandboxFileEntry } from '@nav/shared';
 import { baseEnv, isWin, killTree, spawnShell } from '../util.ts';
+import { DEFAULT_PROXY_PORT, clearEgressPolicy, createEgressProxy, listenEgressProxy, proxyEnv, setEgressPolicy, type EgressPolicy } from './egressProxy.ts';
+import { SandboxError } from './errors.ts';
 import { PathError, resolveInside, sandboxSegments } from './paths.ts';
-import type { SandboxBox, SandboxDriver, SandboxProcess, SandboxSpec, StartOptions } from './types.ts';
+import type { SandboxBox, SandboxDriver, SandboxProcess, SandboxSpec, StartOptions, WriteOptions } from './types.ts';
 
 export const sandboxesDir = () => path.join(config.dataDir, 'sandboxes');
 
@@ -54,6 +56,9 @@ class ProcessBox implements SandboxBox {
   private workspace: string;
   private home: string;
   private procs = new Set<SandboxProcess>();
+  paused = false;
+  /** Proxy variables when the sandbox has an allow-list (advisory here: the process driver isolates nothing). */
+  proxyEnv: Record<string, string> = {};
 
   constructor(spec: SandboxSpec, root: string) {
     this.id = spec.id;
@@ -73,18 +78,20 @@ class ProcessBox implements SandboxBox {
   }
 
   async start(opts: StartOptions): Promise<SandboxProcess> {
+    if (this.paused) throw new SandboxError(409, 'the sandbox is paused');
     const cwd = await resolveInside(this.workspace, opts.cwd, 'read');
     if (!(await stat(cwd)).isDirectory()) throw new PathError('cwd is not a directory');
     // Only the host basics (PATH, locale, Windows system dirs) plus what the caller asked for.
-    const env: Record<string, string> = { ...baseEnv(this.home), ...this.spec.env, ...opts.env, NAV_SANDBOX_ID: this.id, NAV_SANDBOX_WORKSPACE: this.workspace };
+    const env: Record<string, string> = { ...baseEnv(this.home), ...this.proxyEnv, ...this.spec.env, ...opts.env, NAV_SANDBOX_ID: this.id, NAV_SANDBOX_WORKSPACE: this.workspace };
     let child: ChildProcess;
     if (opts.command !== null) {
-      child = spawnShell(opts.command, cwd, env);
+      // umask 022: new files are not group / world writable whatever the agent's own umask is.
+      child = spawnShell(isWin ? opts.command : `umask 022; ${opts.command}`, cwd, env);
     } else {
       // No PTY without native modules: an interactive shell over pipes.
       child = isWin
         ? spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', '-'], { cwd, env, windowsHide: true })
-        : spawn('/bin/sh', ['-i'], { cwd, env: { ...env, TERM: 'dumb', PS1: '$ ' }, detached: true });
+        : spawn('/bin/sh', ['-c', 'umask 022; exec /bin/sh -i'], { cwd, env: { ...env, TERM: 'dumb', PS1: '$ ' }, detached: true });
     }
     const proc = wrap(child, false);
     this.procs.add(proc);
@@ -92,14 +99,20 @@ class ProcessBox implements SandboxBox {
     return proc;
   }
 
-  async writeFile(rel: string, data: Buffer, mode = 0o644): Promise<{ size: number }> {
+  async writeFile(rel: string, data: Buffer, opts: WriteOptions = {}) {
     if (!sandboxSegments(rel).length) throw new PathError('path names the workspace root');
     const file = await resolveInside(this.workspace, rel, 'write');
-    const st = await lstat(file).catch(() => null);
+    const st = await stat(file).catch(() => null);
     if (st?.isDirectory()) throw new PathError('path is a directory', 409);
-    await writeFile(file, data, { mode: mode & 0o777 });
-    if (!isWin) await chmod(file, mode & 0o777).catch(() => {});
-    return { size: data.length };
+    // Overwriting keeps the file's mode and owner unless the caller sets them.
+    const mode = (opts.mode ?? (st ? st.mode & 0o7777 : 0o644)) & 0o7777;
+    await writeFile(file, data, { mode });
+    if (!isWin) await chmod(file, mode).catch(() => {});
+    const uid = opts.uid ?? st?.uid ?? process.getuid?.() ?? 0;
+    const gid = opts.gid ?? st?.gid ?? process.getgid?.() ?? 0;
+    // Only an agent running as root can give a file away; otherwise files stay the agent user's.
+    if (!isWin && (opts.uid !== undefined || opts.gid !== undefined) && process.getuid?.() === 0) await chown(file, uid, gid).catch(() => {});
+    return { size: data.length, mode, uid, gid };
   }
 
   async readFile(rel: string) {
@@ -144,7 +157,26 @@ class ProcessBox implements SandboxBox {
     await extractInto(tar, this.workspace);
   }
 
+  async pause(keepHome: boolean): Promise<void> {
+    this.paused = true;
+    await Promise.all([...this.procs].map((p) => p.kill().catch(() => {})));
+    if (!keepHome) {
+      await rm(this.home, { recursive: true, force: true }).catch(() => {});
+      await this.init();
+    }
+  }
+
+  async resume(): Promise<void> {
+    this.paused = false;
+  }
+
+  async portTarget(port: number) {
+    if (this.paused) throw new SandboxError(409, 'the sandbox is paused');
+    return { host: '127.0.0.1', port };
+  }
+
   async destroy(): Promise<void> {
+    clearEgressPolicy(this.id);
     await Promise.all([...this.procs].map((p) => p.kill()));
     // Windows can hold a handle briefly after the tree dies.
     for (let i = 0; i < 5; i++) {
@@ -158,7 +190,19 @@ class ProcessBox implements SandboxBox {
   }
 }
 
-export function processSandboxDriver(): SandboxDriver {
+export function processSandboxDriver(hooks: { egressPolicy?: (sandboxId: string) => Promise<EgressPolicy | null> } = {}): SandboxDriver {
+  let proxy: { host: string; port: number } | null = null;
+  let starting: Promise<void> | null = null;
+  const ensureProxy = () => (starting ??= (async () => {
+    if (await listenEgressProxy(createEgressProxy(), '127.0.0.1', DEFAULT_PROXY_PORT)) proxy = { host: '127.0.0.1', port: DEFAULT_PROXY_PORT };
+  })());
+  const policyFor = async (box: ProcessBox, id: string) => {
+    const policy = await hooks.egressPolicy?.(id).catch(() => null);
+    if (!policy?.allowedHosts.length) return;
+    await ensureProxy();
+    setEgressPolicy(id, policy);
+    if (proxy) box.proxyEnv = proxyEnv(id, proxy.host, proxy.port);
+  };
   return {
     name: 'process',
     isolated: false,
@@ -169,7 +213,18 @@ export function processSandboxDriver(): SandboxDriver {
       await rm(root, { recursive: true, force: true });
       const box = new ProcessBox(spec, root);
       await box.init();
+      if (spec.allowedHosts?.length) await policyFor(box, spec.id);
       return box;
+    },
+    // Processes die with the agent, but the directories stay: a paused sandbox resumes after a restart.
+    async adopt(id) {
+      if (!/^[a-z0-9_]+$/.test(id)) return null;
+      const root = path.join(sandboxesDir(), id);
+      if (!(await stat(path.join(root, 'workspace')).catch(() => null))?.isDirectory()) return null;
+      const box = new ProcessBox({ id, workspaceId: '', image: '', runtime: null, plan: { id: '', name: '', cpu: 0, memoryMB: 0, diskMB: 0, pids: 0 }, env: {}, networkAccess: 'none' }, root);
+      box.paused = true;
+      await policyFor(box, id);
+      return { box, running: false };
     },
     async sweep(keep) {
       const dir = sandboxesDir();

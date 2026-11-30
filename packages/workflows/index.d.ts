@@ -39,6 +39,12 @@ export interface TaskContext {
   run<O = any>(task: string, input?: unknown): Promise<O>;
   /** Durable sleep: the run waits without holding a process. */
   sleep(ms: number): Promise<void>;
+  /**
+   * Waits (without holding a process) for POST /workflow-runs/:id/signal with this name and resolves with its
+   * payload. Rejects with SignalTimeoutError after `timeoutMs` (no timeout by default). Signals sent before the
+   * run reaches this call are buffered and delivered in order.
+   */
+  waitForSignal<P = any>(name: string, options?: { timeoutMs?: number } | number): Promise<P>;
 }
 
 export type TaskFn<I, O> = (input: I, ctx: TaskContext) => O | Promise<O>;
@@ -48,10 +54,12 @@ export function task<I = any, O = any>(name: string, options: TaskOptions, fn: T
 
 export interface StepRecord {
   seq: number;
-  kind: 'run' | 'sleep';
+  kind: 'run' | 'sleep' | 'signal';
   task?: string;
+  /** Signal steps: the signal name. */
+  name?: string;
   runId?: string;
-  status: 'succeeded' | 'failed' | 'canceled' | 'pending';
+  status: 'succeeded' | 'failed' | 'canceled' | 'pending' | 'timed_out';
   output?: Json;
   error?: { name?: string; message: string } | null;
 }
@@ -66,7 +74,10 @@ export interface Invocation {
 
 export interface SerializedError { name: string; message: string; stack: string | null }
 
-export type StepRequest = { seq: number; kind: 'run'; task: string; input: Json } | { seq: number; kind: 'sleep'; ms: number };
+export type StepRequest =
+  | { seq: number; kind: 'run'; task: string; input: Json }
+  | { seq: number; kind: 'sleep'; ms: number }
+  | { seq: number; kind: 'signal'; name: string; timeoutMs?: number };
 
 export type ExecutionResult =
   | { status: 'succeeded'; output: Json }
@@ -96,6 +107,10 @@ export class TaskRunError extends Error {
   readonly runId: string | null;
   readonly status: 'failed' | 'canceled';
 }
+export class SignalTimeoutError extends Error {
+  readonly signal: string;
+  readonly retryable: false;
+}
 export class NonDeterminismError extends Error {
   readonly retryable: false;
 }
@@ -120,6 +135,7 @@ export interface WorkflowRun {
 export interface Client {
   runTask(workflow: string, task: string, input?: unknown, options?: { idempotencyKey?: string }): Promise<WorkflowRun>;
   getRun(runId: string): Promise<WorkflowRun>;
+  signalRun(runId: string, name: string, payload?: unknown): Promise<{ delivered: boolean; buffered: boolean; run: WorkflowRun }>;
   cancelRun(runId: string): Promise<unknown>;
   waitForRun(runId: string, options?: { timeoutMs?: number; intervalMs?: number }): Promise<WorkflowRun>;
 }

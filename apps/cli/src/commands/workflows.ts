@@ -19,6 +19,7 @@ const GET_USAGE = 'nav workflows get <run-id> [--json]';
 const LOGS_USAGE = 'nav workflows logs <run-id> [--json]';
 const CANCEL_USAGE = 'nav workflows cancel <run-id> [--json]';
 const RETRY_USAGE = 'nav workflows retry <run-id> [--wait] [--json]';
+const SIGNAL_USAGE = "nav workflows signal <run-id> <name> [--payload '<json>'] [--json]";
 
 async function findWorkflow(ctx: WorkspaceContext, ref: string): Promise<Workflow> {
   const { items } = await ctx.client.get<Page<Workflow>>(`/workspaces/${ctx.workspaceId}/workflows`);
@@ -203,6 +204,28 @@ async function retryRun(argv: string[]): Promise<void> {
   await finish(ctx, run, args.bool('wait'), args.bool('json'), 'Retried as');
 }
 
+async function signalRun(argv: string[]): Promise<void> {
+  const args = parseCommandArgs(argv, { payload: { type: 'string' } });
+  const id = args.arg(0, 'run id', SIGNAL_USAGE);
+  const name = args.arg(1, 'signal name', SIGNAL_USAGE);
+  args.maxPositionals(2, SIGNAL_USAGE);
+  let payload: unknown;
+  const raw = args.str('payload');
+  if (raw !== undefined) {
+    try {
+      payload = JSON.parse(raw);
+    } catch (error) {
+      throw new UsageError(`--payload is not valid JSON: ${(error as Error).message}`);
+    }
+  }
+  const ctx = await workspaceContext();
+  const res = await ctx.client.post<{ delivered: boolean; buffered: boolean; run: WorkflowRun }>(
+    `/workflow-runs/${encodeURIComponent(id)}/signal`, { name, ...(payload !== undefined ? { payload } : {}) },
+  );
+  if (args.bool('json')) return printJson(res);
+  out(res.delivered ? green(`Signal ${name} delivered to run ${res.run.id} (${res.run.status})`) : `Signal ${name} buffered: run ${res.run.id} receives it when it waits for it`);
+}
+
 async function workflowsCommand(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
   switch (sub) {
@@ -216,6 +239,7 @@ async function workflowsCommand(argv: string[]): Promise<void> {
     case 'logs': return runLogs(rest);
     case 'cancel': return cancelRun(rest);
     case 'retry': return retryRun(rest);
+    case 'signal': return signalRun(rest);
     default:
       if (sub.startsWith('-')) return listWorkflows(argv);
       throw new UsageError(`unknown workflows subcommand "${sub}"`, 'run nav help workflows to see the subcommands');
@@ -227,7 +251,7 @@ export const workflowCommands: CommandDef[] = [
     name: 'workflows',
     summary: 'Run and inspect durable workflow tasks',
     usage: [
-      LIST_USAGE, TASKS_USAGE, RUN_USAGE, RUNS_USAGE, GET_USAGE, LOGS_USAGE, CANCEL_USAGE, RETRY_USAGE,
+      LIST_USAGE, TASKS_USAGE, RUN_USAGE, RUNS_USAGE, GET_USAGE, LOGS_USAGE, CANCEL_USAGE, RETRY_USAGE, SIGNAL_USAGE,
       `Example: nav workflows run jobs send-email --input '{"to":"ada@example.com"}' --wait`,
     ],
     run: workflowsCommand,

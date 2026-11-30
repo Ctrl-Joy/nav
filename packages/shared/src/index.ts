@@ -13,7 +13,7 @@ export const DEPLOY_ACTIVE: DeployStatus[] = ['queued', 'build_in_progress', 'pr
 export const DEPLOY_FAILED: DeployStatus[] = ['build_failed', 'pre_deploy_failed', 'update_failed'];
 
 export type DeployTrigger =
-  | 'new_service' | 'git_push' | 'manual' | 'api' | 'rollback' | 'deploy_hook'
+  | 'new_service' | 'git_push' | 'manual' | 'api' | 'rollback' | 'deploy_hook' | 'poll'
   | 'env_change' | 'blueprint' | 'preview' | 'config_change';
 
 export type ServiceStatus = 'created' | 'deploying' | 'live' | 'failed' | 'suspended' | 'sleeping';
@@ -193,6 +193,8 @@ export interface Service {
   instanceCount: number;
   autoscaling: Autoscaling;
   autoDeploy: AutoDeploy;
+  /** Polls the repository's branch every N seconds and deploys new commits (no GitHub App needed); null = off. */
+  gitPollSeconds: number | null;
   buildFilter: { paths: string[]; ignoredPaths: string[] };
   cronSchedule: string | null;
   disk: Disk | null;
@@ -366,10 +368,14 @@ export interface WorkflowRun {
 /** A replay-journal entry: a ctx.run (child run) or ctx.sleep the run reached. */
 export interface WorkflowStep {
   seq: number;
-  kind: 'run' | 'sleep';
+  kind: 'run' | 'sleep' | 'signal';
   task: string | null;
   childRunId: string | null;
   until: string | null;
+  /** Signal steps (ctx.waitForSignal): the signal name, when its payload arrived, and its timeout (null: none). */
+  signalName: string | null;
+  receivedAt: string | null;
+  timeoutAt: string | null;
 }
 
 export interface WorkflowRunDetail {
@@ -621,6 +627,7 @@ export interface CreateServiceInput {
   plan?: string;
   instanceCount?: number;
   autoDeploy?: AutoDeploy;
+  gitPollSeconds?: number | null;
   cronSchedule?: string | null;
   envVars?: EnvVar[];
   secretFiles?: SecretFile[];
@@ -645,7 +652,7 @@ export function slugify(name: string): string {
 
 export type SandboxRuntime = 'node' | 'python' | 'bash';
 export type SandboxNetworkAccess = 'none' | 'egress';
-export type SandboxStatus = 'starting' | 'running' | 'stopping' | 'stopped' | 'expired' | 'failed';
+export type SandboxStatus = 'starting' | 'running' | 'pausing' | 'paused' | 'resuming' | 'stopping' | 'stopped' | 'expired' | 'failed';
 
 export interface SandboxPlan { id: string; name: string; cpu: number; memoryMB: number; diskMB: number; pids: number }
 
@@ -681,7 +688,19 @@ export const SANDBOX_LIMITS = {
   maxListEntries: 1000,
   /** Concurrent commands inside one sandbox (sync and streaming together). */
   maxConcurrentExecs: 8,
+  /** Paused sandboxes per workspace (they hold disk, not CPU or memory, and do not count as live). */
+  maxPausedPerWorkspace: 50,
+  /** A sandbox paused for longer than this is deleted. */
+  maxPausedSeconds: 7 * 24 * 3600,
+  /** Ports per sandbox that can be opened as private previews. */
+  maxPreviewPorts: 10,
+  /** Entries in a sandbox's egress allow-list, and hosts with injected credentials. */
+  maxAllowedHosts: 100,
+  maxEgressCredentials: 20,
 } as const;
+
+/** A header the node's egress proxy adds to a sandbox's requests to `host`; the sandbox never sees the value. */
+export interface SandboxEgressCredential { host: string; header: string; value: string }
 
 export interface Sandbox {
   id: string;
@@ -700,8 +719,23 @@ export interface Sandbox {
   nodeId: string | null;
   envKeys: string[];
   fromSnapshotId: string | null;
+  /** The user commands run as; null: the image's USER. */
+  user: string | null;
+  registryCredentialId: string | null;
+  /** Ports that can be opened as private previews. */
+  ports: number[];
+  /** The preview URL of each port (sign in through POST /sandboxes/:id/previews, or send an API key). */
+  previews: { port: number; url: string }[];
+  /** When non-empty, egress goes only to these hosts (through the node's egress proxy). */
+  allowedHosts: string[];
+  /** Hosts the egress proxy adds credentials for (values are never returned). */
+  egressCredentialHosts: string[];
   ttlSeconds: number;
+  /** While paused the TTL clock stops: expiresAt is when it would expire if resumed now. */
   expiresAt: string;
+  pausedAt: string | null;
+  /** Whether $HOME survives pause / resume (it is never part of snapshots). */
+  keepHome: boolean;
   execCount: number;
   lastExecAt: string | null;
   error: string | null;

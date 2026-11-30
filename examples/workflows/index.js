@@ -2,7 +2,7 @@
 // dashboard, the CLI (`nav workflows run <workflow> send-email --input '{"to":"ada@example.com"}'`) or the API.
 // The SDK dependency (vendor/nav-workflows.tgz) is packed from packages/workflows by scripts/git-serve.ts when it
 // publishes this repository; in your own repo, vendor a copy the same way (or `npm pack` packages/workflows).
-import { NonRetryableError, task } from '@nav/workflows';
+import { NonRetryableError, SignalTimeoutError, task } from '@nav/workflows';
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -54,4 +54,16 @@ export const welcome = task('welcome', async (input, ctx) => {
   await ctx.run(validateSignup, { email: input?.email });
   const mail = await ctx.run(sendEmail, { to: input.email, subject: 'Welcome!' });
   return { welcomed: input.email, mail };
+});
+
+// Waits for an outside event (POST /workflow-runs/:id/signal {name: 'approval', payload}) without polling: the run
+// holds no process while it waits. A missing approval times out after `timeoutMs`.
+export const awaitApproval = task('await-approval', async (input, ctx) => {
+  try {
+    const decision = await ctx.waitForSignal('approval', { timeoutMs: input?.timeoutMs ?? 60 * 60_000 });
+    return { approved: decision?.approved === true, by: decision?.by ?? null };
+  } catch (err) {
+    if (err instanceof SignalTimeoutError) return { approved: false, timedOut: true };
+    throw err;
+  }
 });

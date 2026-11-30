@@ -47,6 +47,19 @@ export interface CreateOptions {
   ttlSeconds?: number;
   env?: Record<string, string>;
   networkAccess?: SandboxNetworkAccess;
+  /** Egress only to these hosts (`registry.npmjs.org`, `*.pypi.org`); implies networkAccess 'egress'. */
+  allowedHosts?: string[];
+  /**
+   * Headers the node's egress proxy adds to requests to a host; the sandbox never sees the values. Call the host
+   * over plain http:// (e.g. http://api.example.com): the proxy sends the request on over HTTPS with the header.
+   */
+  egressCredentials?: { host: string; header: string; value: string }[];
+  /** Ports that can be opened as private previews (https://sbx-<id>-<port>.<apps domain>). */
+  ports?: number[];
+  /** Run commands as this user (a name from the image, a uid, or uid:gid); default: the image's USER. */
+  user?: string;
+  /** A workspace registry credential, to run a private image from that registry. */
+  registryCredentialId?: string;
   /** Start from a snapshot's /workspace (its image and runtime are the defaults). */
   snapshotId?: string;
   workspaceId?: string;
@@ -215,11 +228,39 @@ export class SandboxHandle {
     });
   }
 
-  async writeFile(path: string, data: string | Uint8Array, opts: { mode?: number } = {}): Promise<{ size: number }> {
+  /**
+   * Writes a file. Replacing a file keeps its owner and mode (an edited script stays executable); a new file
+   * belongs to the sandbox user with mode 0644. `mode`, `uid` and `gid` override that.
+   */
+  async writeFile(path: string, data: string | Uint8Array, opts: { mode?: number; uid?: number; gid?: number } = {}): Promise<{ size: number; mode: number; uid: number; gid: number }> {
     const raw = typeof data === 'string' ? enc.encode(data) : data;
     const query: Record<string, string> = { path };
     if (opts.mode !== undefined) query.mode = opts.mode.toString(8);
+    if (opts.uid !== undefined) query.uid = String(opts.uid);
+    if (opts.gid !== undefined) query.gid = String(opts.gid);
     return this.client.json('PUT', `/sandboxes/${this.id}/files`, { raw }, query);
+  }
+
+  /**
+   * Stops every process and frees CPU and memory; /workspace stays, and so does $HOME unless `keepHome` is false.
+   * The TTL clock stops while paused.
+   */
+  async pause(opts: { keepHome?: boolean } = {}): Promise<Sandbox> {
+    this.info = await this.client.json<Sandbox>('POST', `/sandboxes/${this.id}/pause`, { json: opts });
+    return this.info;
+  }
+
+  async resume(): Promise<Sandbox> {
+    this.info = await this.client.json<Sandbox>('POST', `/sandboxes/${this.id}/resume`, { json: {} });
+    return this.info;
+  }
+
+  /**
+   * A private preview of a port the sandbox serves on (listen on 0.0.0.0). `signInUrl` is a short-lived link for a
+   * browser; code can fetch `url` with `Authorization: Bearer <API key>`.
+   */
+  preview(port: number): Promise<{ port: number; url: string; signInUrl: string; signInExpiresAt: string }> {
+    return this.client.json('POST', `/sandboxes/${this.id}/previews`, { json: { port } });
   }
 
   async readFile(path: string): Promise<Uint8Array> {

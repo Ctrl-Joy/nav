@@ -40,7 +40,7 @@ async function upsertLogStream(workspaceId: string, serviceId: string | null, bo
 }
 
 async function serviceFor(req: FastifyRequest): Promise<Row> {
-  const svc = await one('SELECT id, workspace_id FROM services WHERE id = $1', [(req.params as { id: string }).id]);
+  const svc = await one('SELECT id, workspace_id FROM services WHERE id = $1 OR slug = $1 LIMIT 1', [(req.params as { id: string }).id]);
   if (!svc) throw notFound('service');
   await workspaceRole(req, svc.workspace_id, 'admin').catch((err) => { throw err.status === 403 ? err : notFound('service'); });
   return svc;

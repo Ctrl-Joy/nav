@@ -33,6 +33,11 @@ export interface FirewallInput {
   nodeAddresses: string[];
   /** Upstream DNS resolvers (from /etc/resolv.conf) that must stay reachable on port 53. */
   resolvers: string[];
+  /**
+   * The internal-only sandbox network (allow-listed egress and port previews of sandboxes without network): it has
+   * no route out; from it only the egress proxy on its gateway is reachable on the node.
+   */
+  internal?: { subnet: string; gateway: string; proxyPort: number } | null;
 }
 
 /** The iptables argument lists that install the rules (pure, so it can be unit tested without iptables). */
@@ -55,7 +60,15 @@ export function egressFirewallSteps(input: FirewallInput): FirewallStep[] {
   steps.push({ check: ['-w', '-C', 'DOCKER-USER', '-j', EGRESS_CHAIN], args: ['-w', '-I', 'DOCKER-USER', '1', '-j', EGRESS_CHAIN] });
 
   chain(INPUT_CHAIN);
+  // Replies to connections the node opened (the agent reaching a sandbox port for a preview) stay allowed; a
+  // sandbox can never open a connection to the node itself.
+  steps.push({ args: ['-w', '-A', INPUT_CHAIN, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'RETURN'] });
   steps.push({ args: ['-w', '-A', INPUT_CHAIN, '-s', subnet, '-j', 'DROP'] });
+  const internal = input.internal;
+  if (internal) {
+    steps.push({ args: ['-w', '-A', INPUT_CHAIN, '-s', internal.subnet, '-d', `${internal.gateway}/32`, '-p', 'tcp', '--dport', String(internal.proxyPort), '-j', 'RETURN'] });
+    steps.push({ args: ['-w', '-A', INPUT_CHAIN, '-s', internal.subnet, '-j', 'DROP'] });
+  }
   steps.push({ args: ['-w', '-A', INPUT_CHAIN, '-j', 'RETURN'] });
   steps.push({ check: ['-w', '-C', 'INPUT', '-j', INPUT_CHAIN], args: ['-w', '-I', 'INPUT', '1', '-j', INPUT_CHAIN] });
   return steps;
@@ -81,7 +94,7 @@ const iptables: IptablesRunner = async (args) => { await run('iptables', args, {
  * Installs (or refreshes) the rules for `subnet`. Never throws: returns whether they are in place and logs clearly
  * when they cannot be applied.
  */
-export async function applyEgressFirewall(subnet: string, opts: { runner?: IptablesRunner; log?: (m: string) => void } = {}): Promise<boolean> {
+export async function applyEgressFirewall(subnet: string, opts: { runner?: IptablesRunner; log?: (m: string) => void; internal?: FirewallInput['internal'] } = {}): Promise<boolean> {
   const log = opts.log ?? ((m: string) => console.warn(`[agent] ${m}`));
   if (process.platform !== 'linux') {
     log('sandbox egress filtering is unavailable on this OS: sandboxes with network access can reach private networks reachable from this host');
@@ -95,7 +108,7 @@ export async function applyEgressFirewall(subnet: string, opts: { runner?: Iptab
   const nodeAddresses = Object.values(os.networkInterfaces()).flat().filter((a) => a && a.family === 'IPv4').map((a) => a!.address);
   const resolvers = parseResolvConf(await readFile('/etc/resolv.conf', 'utf8').catch(() => ''));
   try {
-    for (const step of egressFirewallSteps({ subnet, nodeAddresses, resolvers })) {
+    for (const step of egressFirewallSteps({ subnet, nodeAddresses, resolvers, internal: opts.internal ?? null })) {
       if (step.check && (await exec(step.check).then(() => true, () => false))) continue;
       await exec(step.args).catch((err) => { if (!step.ignoreError) throw err; });
     }

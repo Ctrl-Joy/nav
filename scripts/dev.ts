@@ -46,12 +46,54 @@ const env: NodeJS.ProcessEnv = {
   FORCE_COLOR: '1',
 };
 
+/**
+ * Postgres refuses to run as root. As root, the embedded cluster runs as an unprivileged account instead
+ * (NAV_DEV_PG_USER, else postgres, else nobody), in a directory that account can own (NAV_DEV_PG_DIR, default
+ * /var/lib/nav-dev-pg).
+ */
+async function rootPostgres(): Promise<{ runAs: { uid: number; gid: number }; dir: string; user: string }> {
+  const { execFileSync } = await import('node:child_process');
+  const { chown } = await import('node:fs/promises');
+  const id = (user: string, flag: string) => Number(execFileSync('id', [flag, user], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+  const candidates = process.env.NAV_DEV_PG_USER ? [process.env.NAV_DEV_PG_USER] : ['postgres', 'nobody'];
+  for (const user of candidates) {
+    let uid: number;
+    let gid: number;
+    try {
+      uid = id(user, '-u');
+      gid = id(user, '-g');
+    } catch {
+      continue;
+    }
+    if (!Number.isInteger(uid) || uid === 0) continue;
+    const dir = process.env.NAV_DEV_PG_DIR ?? '/var/lib/nav-dev-pg';
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chown(dir, uid, gid);
+    return { runAs: { uid, gid }, dir, user };
+  }
+  throw new Error(`no non-root account to run Postgres as (tried ${candidates.join(', ')}; set NAV_DEV_PG_USER)`);
+}
+
 if (!process.env.NAV_DATABASE_URL) {
   const { initCluster, startCluster } = await import('../apps/control/src/lib/pgcluster.ts');
-  const spec = { dataDir: path.join(dataDir, 'platform-pg'), port: pgPort, superuser: 'nav', password: secrets.NAV_PG_PASSWORD, listen: '127.0.0.1' };
-  console.log(`[dev] platform postgres on 127.0.0.1:${pgPort}`);
-  await initCluster(spec, (l) => console.log(`[pg] ${l}`));
-  await startCluster(spec);
+  const asRoot = process.getuid?.() === 0;
+  try {
+    const root = asRoot ? await rootPostgres() : null;
+    const spec = {
+      dataDir: path.join(root?.dir ?? dataDir, 'platform-pg'), port: pgPort, superuser: 'nav', password: secrets.NAV_PG_PASSWORD, listen: '127.0.0.1',
+      ...(root ? { runAs: root.runAs } : {}),
+    };
+    console.log(`[dev] platform postgres on 127.0.0.1:${pgPort}${root ? ` (running as ${root.user}, data in ${spec.dataDir}, because Postgres refuses to run as root)` : ''}`);
+    await initCluster(spec, (l) => console.log(`[pg] ${l}`));
+    await startCluster(spec);
+  } catch (err) {
+    if (!asRoot) throw err;
+    console.error(`[dev] could not start the embedded Postgres as root: ${(err as Error).message}`);
+    console.error('[dev] Postgres will not run as root. Either run `npm run dev` as a regular user, set NAV_DEV_PG_USER to an account that can');
+    console.error('[dev] read this checkout and its node_modules, or point NAV at an existing database:');
+    console.error('[dev]   NAV_DATABASE_URL=postgres://user:password@host:5432/nav npm run dev');
+    process.exit(1);
+  }
   const pg = (await import('pg')).default;
   const c = new pg.Client({ connectionString: `postgres://nav:${secrets.NAV_PG_PASSWORD}@127.0.0.1:${pgPort}/postgres` });
   await c.connect();

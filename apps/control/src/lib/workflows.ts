@@ -10,8 +10,12 @@
 //    "suspended": the steps are recorded, subtasks become child runs, and the run is 'waiting' (no process, no
 //    concurrency slot). When every step is resolved (children finished, sleeps due) a job resumes it: the code
 //    runs again from the top and recorded steps return their results immediately (replay).
-//  - On a retry, steps whose subtask failed or was canceled are dropped so they run again; succeeded subtasks and
-//    finished sleeps are kept, so an attempt never redoes completed child work.
+//  - ctx.waitForSignal(name, { timeoutMs }) is a journaled 'signal' step: the run waits (no process) until
+//    POST /workflow-runs/:id/signal delivers a payload with that name, or the timeout passes. A signal sent before
+//    the run reaches the step is buffered (workflow_signals) and consumed, oldest first, when it gets there.
+//  - On a retry, steps whose subtask failed or was canceled are dropped so they run again, and so are signal steps
+//    that never received a payload (the retry waits again); succeeded subtasks, finished sleeps and received
+//    signals are kept, so an attempt never redoes completed child work.
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { id } from '@nav/shared/ids';
 import { one, q, tx, type Client, type Row } from '../db/pool.ts';
@@ -21,6 +25,10 @@ export const RUN_JOB = 'workflow_run';
 export const MAX_INPUT_BYTES = 1024 * 1024;
 export const MAX_DEPTH = 10;
 export const MAX_STEPS_PER_RUN = 1000;
+export const MAX_SIGNAL_BYTES = 1024 * 1024;
+/** Signals buffered for a run that has not reached the matching waitForSignal yet. */
+export const MAX_BUFFERED_SIGNALS = 100;
+export const SIGNAL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 export const ACTIVE = ['queued', 'running', 'waiting'];
 export const TERMINAL = ['succeeded', 'failed', 'canceled'];
 
@@ -102,7 +110,8 @@ export async function saveTasks(serviceId: string, deployId: string, tasks: Disc
 /** SQL: every journaled step of run `alias` is resolved (its child finished, or its sleep is due). */
 export const stepsResolved = (alias: string) => `NOT EXISTS (
   SELECT 1 FROM workflow_steps s LEFT JOIN workflow_runs c ON c.id = s.child_run_id
-  WHERE s.run_id = ${alias}.id AND ((s.kind = 'run' AND c.status IN ('queued','running','waiting')) OR (s.kind = 'sleep' AND s.until > now())))`;
+  WHERE s.run_id = ${alias}.id AND ((s.kind = 'run' AND c.status IN ('queued','running','waiting')) OR (s.kind = 'sleep' AND s.until > now())
+    OR (s.kind = 'signal' AND s.received_at IS NULL AND (s.until IS NULL OR s.until > now()))))`;
 
 export function enqueueRun(runId: string, serviceId: string, opts: { runAt?: Date; client?: Client } = {}): Promise<number> {
   return enqueue(RUN_JOB, { runId, serviceId }, { runAt: opts.runAt, client: opts.client, maxAttempts: 1 });
@@ -212,8 +221,9 @@ export async function attemptFailed(run: Row, message: string, retryable: boolea
     if (!row) return null;
     // Failed / canceled subtasks run again on the next attempt; succeeded ones and finished sleeps are replayed.
     await q(
-      `DELETE FROM workflow_steps s WHERE s.run_id = $1 AND s.kind = 'run'
-         AND NOT EXISTS (SELECT 1 FROM workflow_runs c WHERE c.id = s.child_run_id AND c.status IN ('succeeded','queued','running','waiting'))`,
+      `DELETE FROM workflow_steps s WHERE s.run_id = $1 AND ((s.kind = 'run'
+         AND NOT EXISTS (SELECT 1 FROM workflow_runs c WHERE c.id = s.child_run_id AND c.status IN ('succeeded','queued','running','waiting')))
+         OR (s.kind = 'signal' AND s.received_at IS NULL))`,
       [run.id],
     );
     await enqueueRun(run.id, run.service_id, { runAt: new Date(Date.now() + delay * 1000) });
@@ -247,6 +257,37 @@ export async function cancelRun(run: Row): Promise<string[]> {
   const ws = await workspaceOf(run.service_id);
   if (ws) for (const r of rows) await changed(ws, 'workflow_run', r.id, r.service_id);
   return ids;
+}
+
+/**
+ * Delivers a signal to a run: the oldest pending waitForSignal step with that name receives the payload and the run
+ * is woken; with none pending, the signal is buffered until the run reaches one. Terminal runs refuse signals.
+ */
+export async function signalRun(run: Row, name: string, payload: unknown): Promise<{ delivered: boolean; buffered: boolean }> {
+  if (!SIGNAL_NAME.test(name)) throw badRequest('signal names are letters, digits, ".", "_", ":" or "-" (max 128)');
+  const value = JSON.stringify(payload === undefined ? null : payload);
+  if (Buffer.byteLength(value) > MAX_SIGNAL_BYTES) throw badRequest('the signal payload must be at most 1 MB of JSON');
+  const out = await tx(async (c) => {
+    const cur = (await c.query('SELECT status, service_id FROM workflow_runs WHERE id = $1 FOR UPDATE', [run.id])).rows[0];
+    if (!cur) throw notFound('workflow run');
+    if (TERMINAL.includes(cur.status)) throw conflict(`the run is ${cur.status}`);
+    const step = (await c.query(
+      `UPDATE workflow_steps SET payload = $3, received_at = now() WHERE (run_id, seq) = (
+         SELECT run_id, seq FROM workflow_steps WHERE run_id = $1 AND kind = 'signal' AND signal_name = $2 AND received_at IS NULL
+           AND (until IS NULL OR until > now()) ORDER BY seq LIMIT 1) RETURNING seq`,
+      [run.id, name, value],
+    )).rows[0];
+    if (step) {
+      if (cur.status === 'waiting') await enqueueRun(run.id, cur.service_id, { client: c });
+      return { delivered: true, buffered: false };
+    }
+    const { rows: [n] } = await c.query('SELECT count(*)::int AS n FROM workflow_signals WHERE run_id = $1 AND consumed_seq IS NULL', [run.id]);
+    if (n.n >= MAX_BUFFERED_SIGNALS) throw new HttpError(429, 'signal_limit', `this run already has ${n.n} undelivered signals (limit ${MAX_BUFFERED_SIGNALS})`);
+    await c.query('INSERT INTO workflow_signals (id, run_id, name, payload) VALUES ($1,$2,$3,$4)', [id('wfs'), run.id, name, value]);
+    return { delivered: false, buffered: true };
+  });
+  await notifyRun(run);
+  return out;
 }
 
 /** Re-runs a finished top-level run with the same task and input on the live deploy. */

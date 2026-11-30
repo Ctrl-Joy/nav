@@ -8,6 +8,7 @@ import { createDeploy } from '../../lib/deploys.ts';
 import { createPreview, markForDeletion } from '../../lib/services.ts';
 import { verifyWebhookSignature } from '../../lib/github.ts';
 import { matchesBuildFilter } from '../../lib/filters.ts';
+import { SKIP_MARKER, parseHookEvent } from '../../lib/pushHooks.ts';
 import { awaitChecks, eventVerdict, onChecksEvent } from '../../lib/checks.ts';
 import { deletePreviewEnvironment, requestPreviewEnvironment } from '../../lib/previews.ts';
 
@@ -21,6 +22,12 @@ export function isForkPullRequest(pr: { head?: { repo?: { full_name?: string } |
 }
 
 export async function webhookRoutes(app: FastifyInstance) {
+  // Repository webhooks may be sent form-encoded (GitHub's "application/x-www-form-urlencoded": payload=<json>).
+  if (!app.hasContentTypeParser('application/x-www-form-urlencoded')) {
+    app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string', bodyLimit: 5 * 1024 * 1024 }, (_req, body, done) => {
+      done(null, Object.fromEntries(new URLSearchParams(body as string)));
+    });
+  }
   app.post('/webhooks/github', { config: { rateLimit: { max: 600, timeWindow: '1 minute' } } }, async (req, reply) => {
     const raw = (req as unknown as { rawBody?: Buffer }).rawBody ?? Buffer.alloc(0);
     if (!verifyWebhookSignature(raw, req.headers['x-hub-signature-256'] as string | undefined)) throw new HttpError(401, 'bad_signature', 'invalid webhook signature');
@@ -136,7 +143,8 @@ export async function webhookRoutes(app: FastifyInstance) {
     return reply.status(202).send({ ok: true, ignored: event });
   });
 
-  // Deploy hook: POST /deploy-hooks/:serviceId?key=...&ref=<sha>&imgURL=<image>
+  // Deploy hook: POST /deploy-hooks/:serviceId?key=...&ref=<sha>&imgURL=<image>. Also accepts push webhooks from
+  // GitHub, GitLab and Gitea (point a repository webhook at the hook URL): only pushes to the service's branch deploy.
   app.all('/deploy-hooks/:serviceId', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req, reply) => {
     if (req.method !== 'POST' && req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'use POST');
     const { serviceId } = req.params as { serviceId: string };
@@ -146,6 +154,20 @@ export async function webhookRoutes(app: FastifyInstance) {
     if (!ok) throw notFound('deploy hook');
     if (ref && !/^[0-9a-f]{7,40}$/.test(ref)) throw new HttpError(400, 'bad_request', 'ref must be a commit sha');
     if (imgURL && svc.runtime !== 'image') throw new HttpError(400, 'bad_request', 'imgURL is only valid for image-backed services');
+    // A repository webhook (GitHub, GitLab, Gitea) aimed at the hook: deploy pushes to the service's branch only.
+    const hook = parseHookEvent(req.headers, req.body);
+    if (hook.kind === 'ping') return { ok: true };
+    if (hook.kind === 'ignored') return reply.status(202).send({ ok: true, ignored: hook.event });
+    if (hook.kind === 'push') {
+      if (!hook.branch || hook.deleted) return { ok: true, skipped: 'not a branch push' };
+      if (hook.branch !== svc.branch) return { ok: true, skipped: `push to ${hook.branch}, the service deploys ${svc.branch}` };
+      if (SKIP_MARKER.test(hook.message)) return { ok: true, skipped: 'skip marker in commit message' };
+      if (!matchesBuildFilter(svc.root_dir, svc.build_filter, hook.files)) return { ok: true, skipped: 'no changes match the build filter' };
+      const dep = await createDeploy(svc, {
+        trigger: 'deploy_hook', commitSha: ref ?? hook.sha, commitMessage: hook.message.split('\n')[0].slice(0, 500) || null, commitAuthor: hook.author,
+      });
+      return reply.status(201).send({ deploy: ser.deploy(dep) });
+    }
     const dep = await createDeploy(svc, { trigger: 'deploy_hook', commitSha: ref ?? null, imageUrl: imgURL ?? null });
     return reply.status(201).send({ deploy: ser.deploy(dep) });
   });

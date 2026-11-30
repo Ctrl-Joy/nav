@@ -9,6 +9,7 @@ export const TRIGGER_LABEL: Record<DeployTrigger, string> = {
   api: 'API',
   rollback: 'Rollback',
   deploy_hook: 'Deploy hook',
+  poll: 'Repository poll',
   env_change: 'Environment updated',
   blueprint: 'Blueprint sync',
   preview: 'Preview',

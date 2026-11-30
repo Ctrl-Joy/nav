@@ -22,6 +22,8 @@ export interface Entry {
 }
 
 export const HEALTH_TIMEOUT_MS = Number(process.env.NAV_HEALTH_TIMEOUT_MS ?? 15 * 60_000);
+/** How long an instance must stay up after its first successful health probe before it counts as healthy. */
+export const HEALTH_SETTLE_MS = Math.max(0, Number(process.env.NAV_HEALTH_SETTLE_MS ?? 3000) || 0);
 const DRAIN_GRACE_MS = 30_000;
 
 export class InstanceManager {
@@ -137,21 +139,37 @@ export class InstanceManager {
   async waitHealthy(entry: Entry, svc: Row, timeoutMs = HEALTH_TIMEOUT_MS, log?: (l: string) => void): Promise<boolean> {
     const h = entry.handle!;
     let exited = false;
-    h.exited.then(() => (exited = true));
+    let exitCode: number | null = null;
+    h.exited.then((code) => { exited = true; exitCode = code; });
+    const died = () => {
+      log?.(`==> The process exited during the health check${exitCode !== null ? ` (exit code ${exitCode})` : ''}`);
+      return false;
+    };
     if (svc.type === 'worker') {
       await sleep(5000);
-      return !exited;
+      return exited ? died() : true;
     }
+    const path = svc.type === 'web' ? svc.health_check_path : null;
+    // Web services without a health path still have to answer HTTP on /; private services must hold a TCP connection.
+    const mode = svc.type === 'web' ? 'http' : 'tcp';
+    const what = path ? `health check ${path}` : mode === 'http' ? `an HTTP response on port ${h.port}` : `port ${h.port}`;
     const deadline = Date.now() + timeoutMs;
     let attempt = 0;
     while (Date.now() < deadline) {
-      if (exited || entry.stopping) return false;
-      if (h.port && (await healthy(h.host, h.port, svc.type === 'web' ? svc.health_check_path : null))) return true;
+      if (entry.stopping) return false;
+      if (exited) return died();
+      if (h.port && (await healthy(h.host, h.port, path, 5000, mode))) {
+        // A process that answers once and then exits (or crashes on its first request) is not live.
+        await sleep(HEALTH_SETTLE_MS);
+        if (exited) return died();
+        if (entry.stopping) return false;
+        return true;
+      }
       attempt++;
-      if (log && attempt % 15 === 0) log(`==> Waiting for ${svc.type === 'web' && svc.health_check_path ? `health check ${svc.health_check_path}` : `port ${h.port}`} to respond...`);
+      if (log && attempt % 15 === 0) log(`==> Waiting for ${what}...`);
       await sleep(1000);
     }
-    return false;
+    return exited ? died() : false;
   }
 
   async markHealthy(entry: Entry): Promise<void> {

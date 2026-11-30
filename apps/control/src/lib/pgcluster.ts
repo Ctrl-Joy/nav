@@ -4,7 +4,7 @@
 // Used for the platform database in development and for user databases under the process driver.
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chown, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -131,9 +131,15 @@ export function runPg(bin: string, args: string[], opts: { env?: NodeJS.ProcessE
   return run(bin, args, opts);
 }
 
-function run(bin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; onLine?: (l: string) => void; cwd?: string } = {}): Promise<{ code: number; out: string }> {
+/** A non-root account to run the Postgres binaries as (they refuse to run as root). */
+export interface RunAs { uid: number; gid: number }
+
+function run(bin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; onLine?: (l: string) => void; cwd?: string; runAs?: RunAs } = {}): Promise<{ code: number; out: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { env: { ...process.env, ...opts.env }, windowsHide: true, cwd: opts.cwd });
+    const child = spawn(bin, args, {
+      env: { ...process.env, ...opts.env }, windowsHide: true, cwd: opts.cwd ?? (opts.runAs ? '/' : undefined),
+      ...(opts.runAs ? { uid: opts.runAs.uid, gid: opts.runAs.gid } : {}),
+    });
     let out = '';
     const onData = (d: Buffer) => {
       const s = d.toString();
@@ -171,6 +177,8 @@ export interface ClusterSpec {
   recovery?: { restoreDir: string; targetTime?: string };
   /** Upper bound for WAL retained by replication slots (a replica falling further behind must be rebuilt). */
   maxSlotWalKeepMB?: number;
+  /** Run initdb / pg_ctl as this account (when the caller is root); the data directory is chowned to it. */
+  runAs?: RunAs;
 }
 
 /** A postgresql.conf string literal (the config parser treats backslash as an escape character). */
@@ -230,11 +238,15 @@ export function configLines(spec: ClusterSpec): string[] {
 export async function initCluster(spec: ClusterSpec, log: (l: string) => void = () => {}, extraArgs: string[] = []): Promise<void> {
   const bin = spec.binDir ? binariesIn(spec.binDir) : await pgBinaries(spec.version);
   if (existsSync(path.join(spec.dataDir, 'PG_VERSION'))) return;
-  await mkdir(spec.dataDir, { recursive: true });
+  await mkdir(spec.dataDir, { recursive: true, mode: 0o700 });
   const pwfile = path.join(path.dirname(spec.dataDir), `.pw-${path.basename(spec.dataDir)}`);
   await writeFile(pwfile, spec.password + '\n', { mode: 0o600 });
+  if (spec.runAs) {
+    await chown(spec.dataDir, spec.runAs.uid, spec.runAs.gid);
+    await chown(pwfile, spec.runAs.uid, spec.runAs.gid);
+  }
   try {
-    const r = await run(bin.initdb, ['-D', spec.dataDir, '-U', spec.superuser, `--pwfile=${pwfile}`, '--auth=scram-sha-256', '-E', 'UTF8', '--locale=C', ...extraArgs], { onLine: log, env: { LC_ALL: 'C' } });
+    const r = await run(bin.initdb, ['-D', spec.dataDir, '-U', spec.superuser, `--pwfile=${pwfile}`, '--auth=scram-sha-256', '-E', 'UTF8', '--locale=C', ...extraArgs], { onLine: log, env: { LC_ALL: 'C' }, runAs: spec.runAs });
     if (r.code !== 0) throw new Error(`initdb failed: ${r.out.slice(-800)}`);
   } finally {
     await rm(pwfile, { force: true });
@@ -261,6 +273,10 @@ export async function writeConfig(spec: ClusterSpec): Promise<void> {
   ];
   if (os.platform() !== 'win32') hba.splice(1, 0, 'local   all all                 scram-sha-256');
   await writeFile(path.join(spec.dataDir, 'pg_hba.conf'), hba.join('\n') + '\n');
+  if (spec.runAs) {
+    for (const f of ['postgresql.conf', 'pg_hba.conf']) await chown(path.join(spec.dataDir, f), spec.runAs.uid, spec.runAs.gid);
+    if (spec.archiveDir) await chown(spec.archiveDir, spec.runAs.uid, spec.runAs.gid);
+  }
 }
 
 /** Removes settings from postgresql.auto.conf (e.g. the primary_conninfo pg_basebackup -R writes there). */
@@ -274,9 +290,9 @@ export async function stripAutoConf(dataDir: string, keys: string[]): Promise<vo
 
 export async function startCluster(spec: ClusterSpec, log: (l: string) => void = () => {}): Promise<void> {
   const bin = spec.binDir ? binariesIn(spec.binDir) : spec.version ? await pgBinaries(spec.version) : await binariesFor(spec.dataDir);
-  if (await isRunning(spec.dataDir)) return;
+  if (await isRunning(spec.dataDir, spec.runAs)) return;
   const logFile = path.join(spec.dataDir, 'server.log');
-  const r = await run(bin.pg_ctl, ['start', '-D', spec.dataDir, '-l', logFile, '-w', '-t', '60', '-o', `-p ${spec.port}`], { onLine: log });
+  const r = await run(bin.pg_ctl, ['start', '-D', spec.dataDir, '-l', logFile, '-w', '-t', '60', '-o', `-p ${spec.port}`], { onLine: log, runAs: spec.runAs });
   if (r.code !== 0) {
     const tail = await readFile(logFile, 'utf8').catch(() => '');
     throw new Error(`pg_ctl start failed: ${r.out.slice(-400)} ${tail.slice(-800)}`);
@@ -294,9 +310,9 @@ export async function reloadCluster(dataDir: string): Promise<void> {
   await run(bin.pg_ctl, ['reload', '-D', dataDir]);
 }
 
-export async function isRunning(dataDir: string): Promise<boolean> {
+export async function isRunning(dataDir: string, runAs?: RunAs): Promise<boolean> {
   if (!existsSync(path.join(dataDir, 'PG_VERSION'))) return false;
   const bin = await binariesFor(dataDir);
-  const r = await run(bin.pg_ctl, ['status', '-D', dataDir]);
+  const r = await run(bin.pg_ctl, ['status', '-D', dataDir], { runAs });
   return r.code === 0;
 }

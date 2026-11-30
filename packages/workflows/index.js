@@ -7,11 +7,14 @@
 // Results travel back on stdout as base64 chunks between `::nav-workflow:` marker lines (the agent strips them
 // from the run's logs), so any amount of ordinary console output can surround them.
 //
-// Durability is simple replay. `ctx.run(subtask, input)` and `ctx.sleep(ms)` are numbered steps. The first time
+// Durability is simple replay. `ctx.run(subtask, input)`, `ctx.sleep(ms)` and `ctx.waitForSignal(name, opts)` are
+// numbered steps. A signal step waits (without a process) until someone calls POST /workflow-runs/:id/signal with
+// that name (`client.signalRun`), and resolves with the signal's payload; past `timeoutMs` it rejects with
+// SignalTimeoutError. Signals sent before the run reaches the step are buffered and delivered when it gets there. The first time
 // the task reaches an unfinished step, the process reports the steps it wants and exits ("suspended"); NAV records
 // them, runs the subtasks as child runs (or waits out the sleep), then invokes the task again from the start with
 // the recorded results. Completed steps return their recorded value immediately, so only new steps do work.
-// Code outside ctx.run / ctx.sleep therefore runs once per invocation and must be deterministic and safe to
+// Code outside ctx.run / ctx.sleep / ctx.waitForSignal therefore runs once per invocation and must be deterministic and safe to
 // repeat (put side effects such as sending email inside a subtask).
 //
 // Plain JavaScript (with index.d.ts types) so it runs from node_modules without a build step.
@@ -25,6 +28,8 @@ const MARK = '::nav-workflow:';
 const END = '::nav-workflow-end::';
 const CHUNK = 3000;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const SIGNAL_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const MAX_WAIT_MS = 366 * 86_400_000;
 const DEFAULTS = { retries: 0, timeoutSeconds: 3600, backoffSeconds: 5, maxBackoffSeconds: 600 };
 
 /** @type {Map<string, { name: string; fn: Function; options: Record<string, unknown> }>} */
@@ -52,6 +57,16 @@ export class TaskRunError extends Error {
     this.runId = step.runId ?? null;
     this.status = step.status;
     this.cause = step.error ?? undefined;
+  }
+}
+
+/** Thrown by `ctx.waitForSignal` when no signal arrived within its timeout. */
+export class SignalTimeoutError extends Error {
+  constructor(signal, timeoutMs) {
+    super(`no "${signal}" signal arrived${timeoutMs != null ? ` within ${timeoutMs} ms` : ''}`);
+    this.name = 'SignalTimeoutError';
+    this.signal = signal;
+    this.retryable = false;
   }
 }
 
@@ -152,7 +167,8 @@ export async function execute(invocation) {
   // Divergence fails the run even if the task catches the error: the recorded history no longer applies.
   let diverged = null;
   const mismatch = (s, what, step) => {
-    diverged ??= new NonDeterminismError(`step ${s} is ${what} now but was ${step.kind === 'run' ? `run("${step.task}")` : 'sleep()'} on an earlier execution; code outside ctx.run and ctx.sleep must be deterministic`);
+    const was = step.kind === 'run' ? `run("${step.task}")` : step.kind === 'signal' ? `waitForSignal("${step.name}")` : 'sleep()';
+    diverged ??= new NonDeterminismError(`step ${s} is ${what} now but was ${was} on an earlier execution; code outside ctx.run, ctx.sleep and ctx.waitForSignal must be deterministic`);
     return Promise.reject(diverged);
   };
 
@@ -193,6 +209,25 @@ export async function execute(invocation) {
         return pending();
       }
       requests.push({ seq: s, kind: 'sleep', ms: Math.round(ms) });
+      suspend();
+      return pending();
+    },
+    waitForSignal(name, options) {
+      if (typeof name !== 'string' || !SIGNAL_RE.test(name)) return Promise.reject(new TypeError(`invalid signal name ${JSON.stringify(name)}: use letters, digits, ".", "_", ":" or "-" (max 128)`));
+      const timeoutMs = typeof options === 'number' ? options : options?.timeoutMs;
+      if (timeoutMs != null && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+        return Promise.reject(new TypeError('waitForSignal timeoutMs must be a duration in milliseconds'));
+      }
+      const s = ++seq;
+      const step = journal.get(s);
+      if (step) {
+        if (step.kind !== 'signal' || step.name !== name) return mismatch(s, `waitForSignal("${name}")`, step);
+        if (step.status === 'succeeded') return Promise.resolve(toJson(step.output, 'signal payload'));
+        if (step.status === 'timed_out') return Promise.reject(new SignalTimeoutError(name, timeoutMs ?? null));
+        suspend();
+        return pending();
+      }
+      requests.push({ seq: s, kind: 'signal', name, ...(timeoutMs != null ? { timeoutMs: Math.min(Math.round(timeoutMs), MAX_WAIT_MS) } : {}) });
       suspend();
       return pending();
     },
@@ -284,6 +319,10 @@ export function createClient(opts = {}) {
     },
     getRun(runId) {
       return call('GET', `/workflow-runs/${enc(runId)}`).then((r) => r.run);
+    },
+    /** Sends signal `name` (with an optional JSON payload) to a run waiting in ctx.waitForSignal, or buffers it. */
+    signalRun(runId, name, payload) {
+      return call('POST', `/workflow-runs/${enc(runId)}/signal`, { name, ...(payload !== undefined ? { payload } : {}) });
     },
     cancelRun(runId) {
       return call('POST', `/workflow-runs/${enc(runId)}/cancel`, {});

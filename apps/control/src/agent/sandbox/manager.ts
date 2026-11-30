@@ -8,15 +8,10 @@ import { createGunzip, createGzip } from 'node:zlib';
 import { downloadArtifact, uploadArtifact, type StoredArtifact } from '@nav/shared/artifacts';
 import { config } from '@nav/shared/config';
 import { SANDBOX_LIMITS, type SandboxExecResult, type SandboxFileEntry } from '@nav/shared';
-import type { SandboxBox, SandboxDriver, SandboxProcess, SandboxSpec, StartOptions } from './types.ts';
+import { SandboxError } from './errors.ts';
+import type { SandboxBox, SandboxDriver, SandboxProcess, SandboxSpec, StartOptions, WriteOptions } from './types.ts';
 
-export class SandboxError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
+export { SandboxError };
 
 export interface ExecInput {
   command: string;
@@ -69,7 +64,7 @@ export async function collect(proc: SandboxProcess, opts: { timeoutMs: number; m
   };
 }
 
-interface Entry { box: SandboxBox; procs: Set<SandboxProcess>; destroying: boolean }
+interface Entry { box: SandboxBox; procs: Set<SandboxProcess>; destroying: boolean; paused: boolean; busy: boolean }
 
 export class SandboxManager {
   readonly driver: SandboxDriver;
@@ -87,7 +82,14 @@ export class SandboxManager {
     return [...this.boxes.keys()];
   }
 
+  /** A sandbox that can take commands: not paused, not being paused or resumed. */
   private entry(id: string): Entry {
+    const e = this.known(id);
+    if (e.paused || e.busy) throw new SandboxError(409, e.paused ? 'the sandbox is paused; resume it first' : 'the sandbox is being paused or resumed');
+    return e;
+  }
+
+  private known(id: string): Entry {
     const e = this.boxes.get(id);
     if (!e || e.destroying) throw new SandboxError(404, 'sandbox is not running on this node');
     return e;
@@ -105,21 +107,56 @@ export class SandboxManager {
         await box.destroy().catch(() => {});
         throw err;
       }
-      this.boxes.set(spec.id, { box, procs: new Set(), destroying: false });
+      this.boxes.set(spec.id, { box, procs: new Set(), destroying: false, paused: false, busy: false });
       // No network at all counts as filtered, but only where the driver actually isolates the sandbox.
-      const egressFiltered = this.driver.isolated && (spec.networkAccess === 'none' || this.driver.egressFiltered);
+      // A sandbox with preview ports sits on the internal network, which reaches the node unless the firewall is up.
+      const egressFiltered = this.driver.isolated && ((spec.networkAccess === 'none' && !spec.ports?.length) || this.driver.egressFiltered);
       return { ref: box.ref, driver: this.driver.name, isolated: this.driver.isolated, egressFiltered };
     } finally {
       this.creating.delete(spec.id);
     }
   }
 
-  /** Re-attaches to a sandbox that survived an agent restart. */
-  async adopt(id: string): Promise<boolean> {
-    const box = await this.driver.adopt?.(id);
-    if (!box) return false;
-    this.boxes.set(id, { box, procs: new Set(), destroying: false });
-    return true;
+  /** Re-attaches to a sandbox that survived an agent restart: 'running', 'paused', or null when it is gone. */
+  async adopt(id: string): Promise<'running' | 'paused' | null> {
+    const found = await this.driver.adopt?.(id);
+    if (!found) return null;
+    this.boxes.set(id, { box: found.box, procs: new Set(), destroying: false, paused: !found.running, busy: false });
+    return found.running ? 'running' : 'paused';
+  }
+
+  /** Stops every command and the sandbox's processes; its files stay (and $HOME when `keepHome`). */
+  async pause(id: string, keepHome: boolean): Promise<void> {
+    const e = this.known(id);
+    if (e.paused) return;
+    if (e.busy) throw new SandboxError(409, 'the sandbox is being paused or resumed');
+    e.busy = true;
+    try {
+      await Promise.all([...e.procs].map((p) => p.kill().catch(() => {})));
+      await e.box.pause(keepHome);
+      e.paused = true;
+    } finally {
+      e.busy = false;
+    }
+  }
+
+  async resume(id: string): Promise<void> {
+    const e = this.known(id);
+    if (!e.paused) return;
+    if (e.busy) throw new SandboxError(409, 'the sandbox is being paused or resumed');
+    e.busy = true;
+    try {
+      await e.box.resume();
+      e.paused = false;
+    } finally {
+      e.busy = false;
+    }
+  }
+
+  /** Where a port of a running sandbox is reached from this node. */
+  portTarget(id: string, port: number): Promise<{ host: string; port: number }> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new SandboxError(400, 'invalid port');
+    return this.entry(id).box.portTarget(port);
   }
 
   /** Idempotent: kills every running command, then removes the sandbox and its files. */
@@ -156,9 +193,9 @@ export class SandboxManager {
     });
   }
 
-  writeFile(id: string, rel: string, data: Buffer, mode?: number) {
+  writeFile(id: string, rel: string, data: Buffer, opts: WriteOptions = {}) {
     if (data.length > SANDBOX_LIMITS.maxFileBytes) throw new SandboxError(413, 'file is too large');
-    return this.entry(id).box.writeFile(rel, data, mode);
+    return this.entry(id).box.writeFile(rel, data, opts);
   }
 
   readFile(id: string, rel: string) {
