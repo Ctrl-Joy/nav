@@ -1,7 +1,8 @@
 // Sandboxes: isolated, short-lived environments where code (for example from AI agents) is executed via the API.
 //   GET    /sandbox-plans
 //   GET    /workspaces/:ws/sandboxes?status=live|all       POST /workspaces/:ws/sandboxes
-//   GET    /sandboxes/:id                                  DELETE /sandboxes/:id
+//   GET    /sandboxes/:id     PATCH /sandboxes/:id {ttlSeconds?, name?}     DELETE /sandboxes/:id
+//   GET|PUT /workspaces/:ws/sandbox-images {prefixes}       (the workspace's image allowlist; PUT needs admin)
 //   POST   /sandboxes/:id/pause {keepHome}                 POST /sandboxes/:id/resume
 //   POST   /sandboxes/:id/exec                             (streaming: WS /sandboxes/:id/exec/stream, see http/sandboxRelay.ts)
 //   PUT    /sandboxes/:id/files?path=&mode=&uid=&gid=      GET|DELETE /sandboxes/:id/files?path=    GET /sandboxes/:id/ls?path=
@@ -15,14 +16,16 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { id } from '@nav/shared/ids';
 import { encrypt } from '@nav/shared/crypto';
-import { SANDBOX_IMAGES, SANDBOX_LIMITS, SANDBOX_PLANS, type Role, type SandboxExecResult } from '@nav/shared';
+import { SANDBOX_IMAGES, SANDBOX_LIMITS, SANDBOX_PLANS, SANDBOX_TOOL_IMAGES, type Role, type SandboxExecResult } from '@nav/shared';
 import { one, q, tx, type Row } from '../../db/pool.ts';
 import { HttpError, badRequest, conflict, notFound } from '../../lib/core.ts';
 import {
   LIVE, PRESENT, agentError, agentFetch, agentJson, deleteSnapshotArchive, nodeOf, placeSandbox, redactCommand, sandboxOut, sandboxSnapshotOut, teardownSandbox,
   type AgentNode,
 } from '../../lib/sandboxes.ts';
-import { sandboxImageError } from '../../lib/sandboxImages.ts';
+import {
+  DEFAULT_SANDBOX_IMAGES, imagePrefixError, sandboxImageError, sandboxImagePrefixes, workspaceImagePrefixes, workspaceImagesEnabled,
+} from '../../lib/sandboxImages.ts';
 import { registryHost } from '../../agent/sandbox/docker.ts';
 import { HOST_PATTERN } from '../../agent/sandbox/egressProxy.ts';
 import { COOKIE_TTL_S, LINK_TTL_S, PREVIEW_AUTH_PATH, previewUrl, signPreview } from '../../lib/sandboxPreview.ts';
@@ -100,7 +103,34 @@ export async function sandboxRoutes(app: FastifyInstance) {
   // File uploads are raw bytes. JSON-typed uploads were already parsed by the app's JSON parser: use its raw body.
   app.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: SANDBOX_LIMITS.maxFileBytes }, (_req, body, done) => done(null, body));
 
-  app.get('/sandbox-plans', async () => ({ plans: SANDBOX_PLANS, images: SANDBOX_IMAGES, limits: SANDBOX_LIMITS }));
+  app.get('/sandbox-plans', async () => ({ plans: SANDBOX_PLANS, images: SANDBOX_IMAGES, toolImages: SANDBOX_TOOL_IMAGES, limits: SANDBOX_LIMITS }));
+
+  // The workspace's own image allowlist: repository prefixes ("python", "ghcr.io/acme/") on top of the defaults.
+  const imagesView = async (ws: string) => ({
+    enabled: workspaceImagesEnabled(),
+    defaults: DEFAULT_SANDBOX_IMAGES(),
+    operatorPrefixes: sandboxImagePrefixes(),
+    prefixes: (await one<{ sandbox_image_prefixes: string[] }>('SELECT sandbox_image_prefixes FROM workspaces WHERE id = $1', [ws]))?.sandbox_image_prefixes ?? [],
+  });
+
+  app.get('/workspaces/:ws/sandbox-images', async (req) => {
+    const { ws } = req.params as { ws: string };
+    await workspaceRole(req, ws);
+    return imagesView(ws);
+  });
+
+  app.put('/workspaces/:ws/sandbox-images', async (req) => {
+    const { ws } = req.params as { ws: string };
+    await workspaceRole(req, ws, 'admin');
+    if (!workspaceImagesEnabled()) throw new HttpError(403, 'workspace_images_disabled', 'this platform only allows sandbox images set by its operator (NAV_SANDBOX_IMAGES)');
+    const { prefixes } = z.object({ prefixes: z.array(z.string().trim().min(1).max(255)).max(100) }).parse(req.body ?? {});
+    for (const p of prefixes) {
+      const err = imagePrefixError(p);
+      if (err) throw badRequest(`${p}: ${err}`);
+    }
+    await q('UPDATE workspaces SET sandbox_image_prefixes = $2 WHERE id = $1', [ws, [...new Set(prefixes.map((p) => p.toLowerCase()))]]);
+    return imagesView(ws);
+  });
 
   app.get('/workspaces/:ws/sandboxes', async (req) => {
     const { ws } = req.params as { ws: string };
@@ -117,14 +147,12 @@ export async function sandboxRoutes(app: FastifyInstance) {
     const { ws } = req.params as { ws: string };
     await workspaceRole(req, ws, 'developer');
     const user = requireUser(req);
-    const raw = (req.body ?? {}) as { networkAccess?: unknown };
     const body = CreateBody.parse(req.body);
     const plan = SANDBOX_PLANS.find((p) => p.id === body.plan);
     const allowedHosts = [...new Set(body.allowedHosts)];
     const ports = [...new Set(body.ports)].sort((a, b) => a - b);
-    // An allow-list is a kind of egress: asking for it without saying networkAccess means egress.
-    const networkAccess = allowedHosts.length && raw.networkAccess === undefined ? 'egress' : body.networkAccess;
-    if (allowedHosts.length && networkAccess !== 'egress') throw badRequest('allowedHosts needs networkAccess: "egress"');
+    // An allow-list is limited egress: allowedHosts always means networkAccess 'egress', whatever was sent with it.
+    const networkAccess = allowedHosts.length ? 'egress' : body.networkAccess;
     if (body.egressCredentials.length && !allowedHosts.length) throw badRequest('egressCredentials need allowedHosts (credentials are added by the egress proxy)');
     for (const c of body.egressCredentials) {
       if (!allowedHosts.some((p) => (p.startsWith('*.') ? c.host.endsWith(p.slice(1)) : c.host === p))) throw badRequest(`egress credential host ${c.host} is not in allowedHosts`);
@@ -148,7 +176,7 @@ export async function sandboxRoutes(app: FastifyInstance) {
     // pulls them with the credential and only reuses its copy under a digest it got with that same credential.
     const credHost = credential ? registryHost(`${String(credential.registry).replace(/^https?:\/\//, '').replace(/\/+$/, '')}/x`) : null;
     const viaCredential = !!credential && registryHost(image) === credHost;
-    const imageError = viaCredential ? null : sandboxImageError(image);
+    const imageError = viaCredential ? null : sandboxImageError(image, [...sandboxImagePrefixes(), ...(await workspaceImagePrefixes(ws))]);
     if (credential && !viaCredential) throw badRequest(`the image is not on the credential's registry (${credential.registry})`);
     if (imageError) throw badRequest(imageError);
 
@@ -193,6 +221,31 @@ export async function sandboxRoutes(app: FastifyInstance) {
   });
 
   app.get('/sandboxes/:id', async (req) => sandboxOut(await sandboxFor(req)));
+
+  // Extend (or shorten) a sandbox's life: ttlSeconds from now. For a paused sandbox it is the time it gets once
+  // resumed (its clock is stopped). The name can be changed too.
+  app.patch('/sandboxes/:id', async (req) => {
+    const sb = await sandboxFor(req, 'developer');
+    const body = z.object({
+      ttlSeconds: z.number().int().min(SANDBOX_LIMITS.minTtlSeconds).max(SANDBOX_LIMITS.maxTtlSeconds).optional(),
+      name: z.string().trim().min(1).max(64).nullable().optional(),
+    }).parse(req.body ?? {});
+    if (body.ttlSeconds === undefined && body.name === undefined) throw badRequest('nothing to change: send ttlSeconds and / or name');
+    if (body.ttlSeconds !== undefined && !['running', 'paused'].includes(sb.status)) {
+      throw new HttpError(409, 'sandbox_not_running', `the sandbox is ${sb.status}; only running or paused sandboxes can be extended`);
+    }
+    const row = await one(
+      `UPDATE sandboxes SET
+         name = CASE WHEN $4 THEN $5 ELSE name END,
+         ttl_seconds = COALESCE($2::int, ttl_seconds),
+         expires_at = CASE WHEN $2::int IS NOT NULL AND status = 'running' THEN now() + make_interval(secs => $2::int) ELSE expires_at END,
+         ttl_remaining_s = CASE WHEN $2::int IS NOT NULL AND status = 'paused' THEN $2::int ELSE ttl_remaining_s END
+       WHERE id = $1 AND ($2::int IS NULL OR status = ANY($3)) RETURNING *`,
+      [sb.id, body.ttlSeconds ?? null, ['running', 'paused'], body.name !== undefined, body.name ?? null],
+    );
+    if (!row) throw new HttpError(409, 'sandbox_not_running', 'the sandbox changed state; try again');
+    return sandboxOut(row);
+  });
 
   app.delete('/sandboxes/:id', async (req, reply) => {
     const sb = await sandboxFor(req, 'developer');

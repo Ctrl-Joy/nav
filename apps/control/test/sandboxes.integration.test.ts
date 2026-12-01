@@ -280,6 +280,52 @@ test('pause stops everything and keeps the files; resume picks up where it left 
   await sb.delete();
 });
 
+test('a sandbox can be extended, running or paused', async () => {
+  const sb = await create({ ttlSeconds: 120 });
+  const longer = await sb.extend(3600);
+  assert.ok(new Date(longer.expiresAt).getTime() > Date.now() + 3500_000);
+  assert.equal(longer.ttlSeconds, 3600);
+  await sb.pause();
+  // A resumed sandbox is no longer stuck with the time it had left at pause time.
+  await sb.extend(7200);
+  const resumed = await sb.resume();
+  assert.ok(new Date(resumed.expiresAt).getTime() > Date.now() + 7100_000);
+  await assert.rejects(sb.extend(10), (e: { status: number }) => e.status === 400);
+  await sb.delete();
+  await assert.rejects(sb.extend(600), (e: { status: number }) => e.status === 409);
+});
+
+test('allowedHosts always means egress', async () => {
+  for (const networkAccess of [undefined, 'none', 'egress'] as const) {
+    const sb = await create({ allowedHosts: ['registry.npmjs.org'], ...(networkAccess ? { networkAccess } : {}) });
+    assert.equal(sb.info.networkAccess, 'egress', String(networkAccess));
+    assert.deepEqual(sb.info.allowedHosts, ['registry.npmjs.org']);
+    await sb.delete();
+  }
+});
+
+test('workspaces manage their own image allowlist; git-capable images are allowed by default', async () => {
+  const call = async (method: string, p: string, body?: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${API_PORT}/api/v1${p}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  const tool = await create({ image: 'buildpack-deps:bookworm-scm' });
+  await tool.delete();
+  await assert.rejects(nav.create({ image: 'alpine:3.20' }), (e: { status: number; message: string }) => e.status === 400 && /sandbox-images/.test(e.message));
+  const before = await call('GET', `/workspaces/${workspaceId}/sandbox-images`);
+  assert.equal(before.body.enabled, true);
+  assert.ok(before.body.defaults.includes('buildpack-deps:bookworm-scm'));
+  assert.equal((await call('PUT', `/workspaces/${workspaceId}/sandbox-images`, { prefixes: ['nav/'] })).status, 400, 'NAV build images never qualify');
+  assert.equal((await call('PUT', `/workspaces/${workspaceId}/sandbox-images`, { prefixes: ['localhost:5000/'] })).status, 400);
+  const put = await call('PUT', `/workspaces/${workspaceId}/sandbox-images`, { prefixes: ['alpine', 'ghcr.io/acme/'] });
+  assert.equal(put.status, 200, JSON.stringify(put.body));
+  assert.deepEqual(put.body.prefixes, ['alpine', 'ghcr.io/acme/']);
+  const alpine = await create({ image: 'alpine:3.20' });
+  await alpine.delete();
+  await assert.rejects(nav.create({ image: 'alpinex:1' }), (e: { status: number }) => e.status === 400, 'a prefix never matches a longer name');
+  await call('PUT', `/workspaces/${workspaceId}/sandbox-images`, { prefixes: [] });
+});
+
 function viaHost(host: string, p: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
   return new Promise((resolve, reject) => {
     const r = http.request({ host: '127.0.0.1', port: API_PORT, path: p, headers: { host, ...headers } }, (res) => {

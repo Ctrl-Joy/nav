@@ -240,6 +240,9 @@ ports; 100 allowed hosts and 20 egress credentials per sandbox.
 | GET | `/workspaces/:ws/sandboxes` | `?status=live\|all` → `{items: Sandbox[]}` |
 | POST | `/workspaces/:ws/sandboxes` | `{runtime?: node\|python\|bash, image?, plan?, ttlSeconds?, env?, networkAccess?: none\|egress, allowedHosts?, egressCredentials?, ports?, user?, registryCredentialId?, snapshotId?, name?}` → `Sandbox` (201, running); 429 `sandbox_limit` |
 | GET/DELETE | `/sandboxes/:id` | DELETE kills its commands and removes its files (the row stays, status `stopped`) |
+| PATCH | `/sandboxes/:id` | `{ttlSeconds?, name?}` → `Sandbox`. `ttlSeconds` (60 – 86400) is the new time left from now; for a paused sandbox, the time it gets when resumed. Running or paused sandboxes only |
+| GET | `/workspaces/:ws/sandbox-images` | `{enabled, defaults, operatorPrefixes, prefixes}`: the images this workspace may use |
+| PUT | `/workspaces/:ws/sandbox-images` | `{prefixes: ["python", "ghcr.io/acme/"]}` (admin) → as GET. A prefix ending in `/` or `:` matches anything under it; a bare name matches that repository and its tags. NAV build images, local registries and image IDs are refused. 403 `workspace_images_disabled` when the operator set `NAV_SANDBOX_WORKSPACE_IMAGES=0` |
 | POST | `/sandboxes/:id/pause` | `{keepHome?: true}` → `Sandbox` (`paused`). Every process stops and CPU and memory are freed; `/workspace` stays, and `$HOME` too unless `keepHome: false`. The TTL clock stops; paused sandboxes do not count as live |
 | POST | `/sandboxes/:id/resume` | → `Sandbox` (`running`) on the same node, with the TTL that was left (at least a minute); 429 `sandbox_limit` when the workspace is at its live limit |
 | GET | `/sandboxes/:id/previews` | `{items: [{port, url}]}` |
@@ -259,13 +262,16 @@ and control characters are refused, and symlinks that lead outside the sandbox a
 
 - **User.** Commands run as `user` (a name from the image, a uid, or `uid:gid`), else the image's `USER`.
   `/workspace` and `$HOME` belong to that user, and every command starts with `umask 022`.
-- **Images.** The defaults and operator-allowlisted repositories (`NAV_SANDBOX_IMAGES`), or any image on the registry
-  of `registryCredentialId` (a workspace registry credential, private images included). The node remembers the digest
+- **Images.** The defaults, the operator's prefixes (`NAV_SANDBOX_IMAGES`) and the workspace's own prefixes
+  (`PUT /workspaces/:ws/sandbox-images`), or any image on the registry of `registryCredentialId` (a workspace
+  registry credential, private images included). The runtime defaults are slim and have no git; the tool images
+  `buildpack-deps:bookworm-scm`, `node:22-bookworm` and `python:3.13-bookworm` (git, curl, ssh) are allowed
+  everywhere too (`GET /sandbox-plans` lists them as `toolImages`). The node remembers the digest
   it pulled per image and credential (`NAV_SANDBOX_IMAGE_CACHE_SECONDS`, default 600) and reuses its copy while the
   registry's manifest still matches. If Docker Hub rate-limits it, the node falls back to a digest it has already
   verified. `NAV_SANDBOX_REGISTRY_MIRROR` (for example `mirror.gcr.io`) serves Docker Hub images first.
 - **Allowed hosts.** `allowedHosts: ["registry.npmjs.org", "*.pypi.org"]` limits egress to those hosts (`*.x` means
-  subdomains of x). The sandbox runs on an internal-only network, and `HTTP_PROXY` / `HTTPS_PROXY` point at the
+  subdomains of x). It always means `networkAccess: "egress"`; sending `networkAccess` with it is optional. The sandbox runs on an internal-only network, and `HTTP_PROXY` / `HTTPS_PROXY` point at the
   node's egress proxy, which refuses other hosts and names that resolve to private addresses.
   `egressCredentials: [{host, header, value}]` makes the proxy add a header for that host, so the sandbox never sees
   the value. Call that host over `http://` (for example `ANTHROPIC_BASE_URL=http://api.anthropic.com`) and the proxy
