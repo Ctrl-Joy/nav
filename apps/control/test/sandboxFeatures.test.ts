@@ -13,7 +13,7 @@ import {
 import {
   addressBlocked, clearEgressPolicy, createEgressProxy, hostAllowed, identify, proxyEnv, proxyToken, resolvePublic, setEgressPolicy,
 } from '../src/agent/sandbox/egressProxy.ts';
-import { INPUT_CHAIN, egressFirewallSteps } from '../src/agent/sandbox/firewall.ts';
+import { EGRESS_CHAIN, INPUT_CHAIN, egressFirewallSteps, upstreamResolvers } from '../src/agent/sandbox/firewall.ts';
 import { parsePreviewHost, previewHost, signPreview, verifyPreview } from '../src/lib/sandboxPreview.ts';
 import { isSandboxPreviewHost } from '../../edge/src/proxy.ts';
 import type { SandboxSpec } from '../src/agent/sandbox/types.ts';
@@ -55,10 +55,28 @@ test('firewall: replies to the node are allowed, the internal network reaches on
   const steps = egressFirewallSteps({ subnet: '172.30.0.0/16', nodeAddresses: [], resolvers: [], internal: { subnet: '172.31.0.0/16', gateway: '172.31.0.1', proxyPort: 3128 } });
   const args = steps.map((s) => s.args.join(' '));
   const est = args.indexOf(`-w -A ${INPUT_CHAIN} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN`);
-  const proxy = args.indexOf(`-w -A ${INPUT_CHAIN} -s 172.31.0.0/16 -d 172.31.0.1/32 -p tcp --dport 3128 -j RETURN`);
+  // ACCEPT, not RETURN: the host's own INPUT rules may end in a REJECT (Oracle Cloud images do).
+  const proxy = args.indexOf(`-w -A ${INPUT_CHAIN} -s 172.31.0.0/16 -d 172.31.0.1/32 -p tcp --dport 3128 -j ACCEPT`);
   const drop = args.indexOf(`-w -A ${INPUT_CHAIN} -s 172.31.0.0/16 -j DROP`);
   assert.ok(est >= 0 && est < args.indexOf(`-w -A ${INPUT_CHAIN} -s 172.30.0.0/16 -j DROP`));
   assert.ok(proxy >= 0 && proxy < drop);
+});
+
+test('firewall: a link-local cloud resolver stays reachable for DNS, the metadata service does not', () => {
+  // Oracle Cloud with systemd-resolved: /etc/resolv.conf names the stub, the real resolver is 169.254.169.254.
+  const resolvers = upstreamResolvers('nameserver 127.0.0.53\noptions edns0\n', 'nameserver 169.254.169.254\n');
+  assert.deepEqual(resolvers, ['169.254.169.254']);
+  assert.deepEqual(upstreamResolvers('nameserver 10.0.0.2\n', 'nameserver 1.1.1.1\n'), ['10.0.0.2'], 'a real resolv.conf wins');
+  const args = egressFirewallSteps({ subnet: '172.18.0.0/16', nodeAddresses: [], resolvers }).map((s) => s.args.join(' '));
+  for (const proto of ['udp', 'tcp']) {
+    const dns = args.indexOf(`-w -A ${EGRESS_CHAIN} -d 169.254.169.254/32 -p ${proto} --dport 53 -j RETURN`);
+    assert.ok(dns >= 0, proto);
+    // Before every drop that would catch it: the sandbox link-local drop and the build / app bridge drops.
+    for (const drop of [`-w -A ${EGRESS_CHAIN} -s 172.18.0.0/16 -d 169.254.0.0/16 -j DROP`, `-w -A ${EGRESS_CHAIN} -i br-+ -d 169.254.0.0/16 -j DROP`, `-w -A ${EGRESS_CHAIN} -i docker0 -d 169.254.0.0/16 -j DROP`]) {
+      assert.ok(dns < args.indexOf(drop), drop);
+    }
+  }
+  assert.ok(!args.some((a) => a.includes('169.254.169.254') && !a.includes('--dport 53')), 'only DNS: the metadata service stays blocked');
 });
 
 test('image references: Docker Hub detection and mirror rewriting', () => {

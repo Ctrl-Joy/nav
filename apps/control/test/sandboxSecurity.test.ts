@@ -61,9 +61,9 @@ test('egress firewall rules: private ranges and the node dropped for the sandbox
   }
   for (const r of ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16', '127.0.0.0/8']) assert.ok(BLOCKED_RANGES.includes(r), r);
   // DNS to the node's resolver is allowed before the drops; loopback resolvers are reached from the host namespace.
-  const dns = args.indexOf(`-w -A ${EGRESS_CHAIN} -s 172.30.0.0/16 -d 10.0.0.2/32 -p udp --dport 53 -j RETURN`);
+  const dns = args.indexOf(`-w -A ${EGRESS_CHAIN} -d 10.0.0.2/32 -p udp --dport 53 -j RETURN`);
   assert.ok(dns >= 0 && dns < args.indexOf(`-w -A ${EGRESS_CHAIN} -s 172.30.0.0/16 -d 10.0.0.0/8 -j DROP`));
-  assert.ok(args.includes(`-w -A ${EGRESS_CHAIN} -s 172.30.0.0/16 -d 10.0.0.2/32 -p tcp --dport 53 -j RETURN`));
+  assert.ok(args.includes(`-w -A ${EGRESS_CHAIN} -d 10.0.0.2/32 -p tcp --dport 53 -j RETURN`));
   assert.ok(!args.some((a) => a.includes('127.0.0.53') || a.includes('fe80')));
   // App networks lose the metadata service.
   assert.ok(args.includes(`-w -A ${EGRESS_CHAIN} -i br-+ -d 169.254.0.0/16 -j DROP`));
