@@ -669,6 +669,12 @@ export const SANDBOX_IMAGES: Record<SandboxRuntime, string> = {
   bash: 'debian:bookworm-slim',
 };
 
+/**
+ * Images every workspace may use besides the runtime defaults: the slim defaults have no git, these do (full
+ * Debian bases with git, curl and ssh). Pass one as `image`.
+ */
+export const SANDBOX_TOOL_IMAGES: string[] = ['buildpack-deps:bookworm-scm', 'node:22-bookworm', 'python:3.13-bookworm'];
+
 /** Hard limits, enforced by the control plane (and again by the agent where they bound resource use). */
 export const SANDBOX_LIMITS = {
   minTtlSeconds: 60,

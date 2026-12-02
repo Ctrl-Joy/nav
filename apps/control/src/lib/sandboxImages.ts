@@ -1,8 +1,32 @@
 // Which images a sandbox may run. A sandbox image is always pulled from its registry (never taken from the node's
-// local image cache, which also holds other tenants' builds), so only public images on an allowlist are accepted:
-// the platform defaults (SANDBOX_IMAGES) plus repository prefixes an operator lists in NAV_SANDBOX_IMAGES
-// (comma-separated, e.g. "python,ghcr.io/acme/"). NAV's own build tags (nav/...) and bare image IDs never qualify.
-import { SANDBOX_IMAGES } from '@nav/shared';
+// local image cache, which also holds other tenants' builds), so only images on an allowlist are accepted:
+//  - the platform defaults: the runtime images (SANDBOX_IMAGES) and the git-capable tool images (SANDBOX_TOOL_IMAGES);
+//  - repository prefixes an operator lists in NAV_SANDBOX_IMAGES (comma-separated, e.g. "python,ghcr.io/acme/");
+//  - prefixes a workspace admin adds for that workspace through the API (PUT /workspaces/:ws/sandbox-images),
+//    unless the operator turns that off with NAV_SANDBOX_WORKSPACE_IMAGES=0.
+// NAV's own build tags (nav/...), local registries and bare image IDs never qualify, whatever any list says.
+import { SANDBOX_IMAGES, SANDBOX_TOOL_IMAGES } from '@nav/shared';
+import { one } from '../db/pool.ts';
+
+/** Whether workspaces may keep their own allowlist (operators can reserve the decision for themselves). */
+export const workspaceImagesEnabled = () => process.env.NAV_SANDBOX_WORKSPACE_IMAGES !== '0';
+
+/** A workspace's own allowlisted prefixes (none when the operator disabled workspace allowlists). */
+export async function workspaceImagePrefixes(workspaceId: string): Promise<string[]> {
+  if (!workspaceImagesEnabled()) return [];
+  const r = await one<{ sandbox_image_prefixes: string[] | null }>('SELECT sandbox_image_prefixes FROM workspaces WHERE id = $1', [workspaceId]);
+  return (r?.sandbox_image_prefixes ?? []).map((p) => canonical(p)).filter(Boolean);
+}
+
+/** Null when `prefix` may go on an allowlist, otherwise why not. */
+export function imagePrefixError(prefix: string): string | null {
+  const p = canonical(prefix);
+  if (!p || p.length > 255 || !/^[a-z0-9][a-z0-9._\-/:]*$/.test(p)) return 'a prefix is a repository name or the start of one, e.g. "python", "ghcr.io/acme/"';
+  return forbiddenImageReason(p.endsWith('/') || p.endsWith(':') ? `${p}x` : p);
+}
+
+/** The defaults every workspace may use without any allowlist. */
+export const DEFAULT_SANDBOX_IMAGES = () => [...Object.values(SANDBOX_IMAGES), ...SANDBOX_TOOL_IMAGES];
 
 /** Drops the implicit Docker Hub registry and library/ namespace: docker.io/library/python:3 -> python:3. */
 function canonical(ref: string): string {
@@ -31,13 +55,13 @@ export function sandboxImageError(ref: string, prefixes = sandboxImagePrefixes()
   if (forbidden) return forbidden;
   const r = canonical(ref);
   const repo = r.split('@')[0];
-  if (Object.values(SANDBOX_IMAGES).some((d) => canonical(d) === r || canonical(d) === repo)) return null;
+  if (DEFAULT_SANDBOX_IMAGES().some((d) => canonical(d) === r || canonical(d) === repo)) return null;
   const ok = prefixes.some((p) => {
     if (p.endsWith('/') || p.endsWith(':')) return repo.startsWith(p);
     // A bare repository prefix matches itself and its tags/digests, never a longer name (python != pythonx).
     return repo === p || repo.startsWith(`${p}:`) || repo.startsWith(`${p}/`);
   });
-  return ok ? null : `image is not on this platform's sandbox allowlist (defaults: ${Object.values(SANDBOX_IMAGES).join(', ')}; operators add more with NAV_SANDBOX_IMAGES)`;
+  return ok ? null : `image is not on this workspace's sandbox allowlist (defaults: ${DEFAULT_SANDBOX_IMAGES().join(', ')}; workspace admins add more with PUT /workspaces/:ws/sandbox-images, operators with NAV_SANDBOX_IMAGES)`;
 }
 
 /** The repository part of a reference, without tag or digest: ghcr.io:443/a/b:1@sha256:.. -> ghcr.io:443/a/b. */

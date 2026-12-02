@@ -134,6 +134,7 @@ Per node, set the same `NAV_DATABASE_URL` and `NAV_MASTER_KEY`, plus:
 | `NAV_SANDBOX_REGISTRY_MIRROR` | Pull-through mirror for Docker Hub sandbox images (e.g. `mirror.gcr.io`); Docker Hub itself is the fallback |
 | `NAV_SANDBOX_IMAGE_CACHE_SECONDS` | How long a sandbox image's digest is trusted without asking the registry (default 600) |
 | `NAV_SANDBOX_PROXY_PORT` | Port of the sandbox egress proxy on the internal sandbox network's gateway (default 3128) |
+| `NAV_SANDBOX_WORKSPACE_IMAGES` | `0` keeps the sandbox image allowlist operator-only: workspaces cannot add their own prefixes |
 | `NAV_SANDBOX_PREVIEWS` | `0` stops the edge from routing `sbx-<id>-<port>.<apps domain>` preview hosts to the control plane |
 
 `npm run dev` as root runs the embedded Postgres as `NAV_DEV_PG_USER` (default `postgres`, else `nobody`) with its data in

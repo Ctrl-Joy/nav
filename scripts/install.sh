@@ -467,8 +467,11 @@ write_units() {
   write_unit nav-control "NAV control plane (API, dashboard, scheduler)" apps/control/src/main.ts \
     "NoNewPrivileges=true"
   # The agent drives Docker through its socket: the docker group is root-equivalent, which is why apps run in containers.
+  # CAP_NET_ADMIN lets it install the sandbox egress firewall (iptables); without it, sandboxes with a network can
+  # reach this host and its private network. Apps never inherit it: this installer always uses the docker runtime.
   write_unit nav-agent "NAV node agent (builds and runs instances)" apps/control/src/agent/main.ts \
     "SupplementaryGroups=docker
+AmbientCapabilities=CAP_NET_ADMIN
 KillMode=mixed
 TimeoutStopSec=30"
   write_unit nav-edge "NAV edge (public HTTP/HTTPS ingress on 80/443)" apps/edge/src/main.ts \

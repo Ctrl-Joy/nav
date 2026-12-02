@@ -47,7 +47,7 @@ export interface CreateOptions {
   ttlSeconds?: number;
   env?: Record<string, string>;
   networkAccess?: SandboxNetworkAccess;
-  /** Egress only to these hosts (`registry.npmjs.org`, `*.pypi.org`); implies networkAccess 'egress'. */
+  /** Egress only to these hosts (`registry.npmjs.org`, `*.pypi.org`); always means networkAccess 'egress'. */
   allowedHosts?: string[];
   /**
    * Headers the node's egress proxy adds to requests to a host; the sandbox never sees the values. Call the host
@@ -247,6 +247,12 @@ export class SandboxHandle {
    */
   async pause(opts: { keepHome?: boolean } = {}): Promise<Sandbox> {
     this.info = await this.client.json<Sandbox>('POST', `/sandboxes/${this.id}/pause`, { json: opts });
+    return this.info;
+  }
+
+  /** Sets the time left to `ttlSeconds` from now (for a paused sandbox: the time it gets when resumed). */
+  async extend(ttlSeconds: number): Promise<Sandbox> {
+    this.info = await this.client.json<Sandbox>('PATCH', `/sandboxes/${this.id}`, { json: { ttlSeconds } });
     return this.info;
   }
 
