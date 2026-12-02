@@ -2,7 +2,7 @@
   "name": "nav",
   "private": true,
   "version": "0.1.0",
-  "description": "NAV — a self-hostable platform-as-a-service",
+  "description": "NAV \u2014 a self-hostable platform-as-a-service",
   "type": "module",
   "workspaces": [
     "packages/*",
@@ -13,7 +13,7 @@
   },
   "scripts": {
     "dev": "node scripts/dev.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc -p apps/control/tsconfig.json --noEmit && tsc -p apps/edge/tsconfig.json --noEmit",
     "test": "node --test \"apps/*/test/**/*.test.ts\" \"packages/*/test/**/*.test.js\""
   },
   "devDependencies": {
