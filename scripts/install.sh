@@ -77,8 +77,16 @@ main() {
       saved_repo=$(prev NAV_INSTALL_REPO); saved_branch=$(prev NAV_INSTALL_BRANCH)
       repo=${repo:-$saved_repo}; branch=${branch:-$saved_branch}
       repo=${repo:-$DEFAULT_REPO}; branch=${branch:-$DEFAULT_BRANCH}
-      deploy_code "$repo" "$branch"
-      remember_install_source "$repo" "$branch"
+      if [[ ${NAV_UPGRADE_STAGE:-} != after-pull ]]; then
+        deploy_code "$repo" "$branch"
+        remember_install_source "$repo" "$branch"
+        # This process is still the installer as it was before the pull. The remaining steps run from the copy just
+        # pulled, so changes to units, migrations or restarts take effect in this same upgrade (the code is not
+        # pulled or built again).
+        [[ -f $NAV_HOME/scripts/install.sh ]] || die "the pulled code has no scripts/install.sh"
+        log "continuing with the updated installer"
+        NAV_UPGRADE_STAGE=after-pull exec bash "$NAV_HOME/scripts/install.sh" --upgrade
+      fi
       write_units
       run_migrations
       restart_units
